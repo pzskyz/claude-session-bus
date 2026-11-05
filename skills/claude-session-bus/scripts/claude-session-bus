@@ -243,23 +243,21 @@ cmd_task() {
 cmd_board() {
   local all=0; [ "${1:-}" = "--all" ] && all=1
   local -a ids o; mapfile -t ids < <(rc ZRANGE bus:tasks 0 -1)
-  local id shown=0 st
-  {
-    printf 'TASK\tSTATUS\tASSIGNEE\tAGE\tUPDATED\tDESC\n'
-    for id in "${ids[@]}"; do
-      [ -n "$id" ] || continue
-      mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated)
-      st=${o[0]}; [ "$st" = "done" ] && [ $all = 0 ] && continue
-      local asg="-"
-      if [ -n "${o[1]:-}" ]; then
-        local ost; ost=$(rc HGET "bus:status:${o[1]}" state); is_online "${o[1]}" && asg="${o[1]}(on${ost:+,$ost})" || asg="${o[1]}(OFF)"
-      fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$asg" "$(human_age $(($(now)-${o[3]})))" "$(human_age $(($(now)-${o[4]})))" "$(trunc "$(printf %s "${o[2]}" | unb64)" 60)"
-      shown=$((shown+1))
-    done
-  } | table
-  [ $shown -eq 0 ] && echo "(không có task đang mở)"
-  return 0
+  local id st rows="" shown=0 asg ost
+  for id in "${ids[@]}"; do
+    [ -n "$id" ] || continue
+    mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated)
+    st=${o[0]}; if [ "$st" = "done" ] && [ $all = 0 ]; then continue; fi
+    asg="-"
+    if [ -n "${o[1]:-}" ]; then
+      ost=$(rc HGET "bus:status:${o[1]}" state)
+      if is_online "${o[1]}"; then asg="${o[1]}(on${ost:+,$ost})"; else asg="${o[1]}(OFF)"; fi
+    fi
+    rows+="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$st" "$asg" "$(human_age $(($(now)-${o[3]})))" "$(human_age $(($(now)-${o[4]})))" "$(trunc "$(printf %s "${o[2]}" | unb64)" 60)")"$'\n'
+    shown=$((shown+1))
+  done
+  if [ $shown -eq 0 ]; then echo "(không có task đang mở)"; return 0; fi
+  { printf 'TASK\tSTATUS\tASSIGNEE\tAGE\tUPDATED\tDESC\n'; printf '%s' "$rows"; } | table
 }
 
 cmd_log() { # log [N] — nhật ký vĩnh viễn (mới nhất trước)

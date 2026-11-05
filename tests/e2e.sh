@@ -70,9 +70,11 @@ $B task new T-9 "mô tả có dấu ✓" >/dev/null && ok "task new" || bad "tas
 $B task new T-9 "trùng" >/dev/null 2>&1 && bad "từ chối task trùng ID" || ok "từ chối task trùng ID"
 $B task assign T-9 e2ew1 | grep -q 'đã gửi TASK' && ok "task assign gửi TASK" || bad "task assign gửi TASK"
 bd=$($B board); grep -qE 'T-9 +assigned +e2ew1\(on' <<<"$bd" && ok "board: assigned + trạng thái assignee" || { bad "board assigned"; echo "$bd"; }
+grep -q 'không có task đang mở' <<<"$bd" && bad "board có task nhưng báo rỗng" || ok "board có task không báo rỗng"
 $B task move T-9 review >/dev/null; bd=$($B board); grep -qE 'T-9 +review' <<<"$bd" && ok "task move review" || { bad "task move review"; echo "$bd"; }
 $B task move T-9 flying >/dev/null 2>&1 && bad "từ chối STATUS task sai" || ok "từ chối STATUS task sai"
 $B task "done" T-9 >/dev/null; bd=$($B board); grep -q 'T-9' <<<"$bd" && bad "board ẩn task done" || ok "board ẩn task done"
+grep -q 'không có task đang mở' <<<"$bd" && ok "board rỗng báo không có task mở" || { bad "board rỗng"; echo "$bd"; }
 bd=$($B board --all); grep -q 'T-9' <<<"$bd" && ok "board --all hiện task done" || bad "board --all"
 lg=$($B log 30); grep -q 'task-assign T-9' <<<"$lg" && grep -q 'task-move T-9 review -> done' <<<"$lg" && ok "log nhật ký ghi task" || { bad "log"; echo "$lg"; }
 
