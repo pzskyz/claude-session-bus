@@ -36,7 +36,7 @@ $B watch e2ea >"$T/dup2.out" 2>&1 & dp=$!; sleep 3; kill $dp 2>/dev/null
 ( timeout 20 $B watch e2ea >"$T/hold.out" 2>&1 & ); sleep 2
 $B watch e2ea >"$T/dup3.out" 2>&1 & dq=$!; sleep 3; kill $dq 2>/dev/null
 grep -q "ĐÃ CÓ phiên khác canh" "$T/dup3.out" && ok "khóa watcher: watcher thứ hai bị từ chối" || { bad "khóa watcher"; cat "$T/dup3.out"; }
-$B who | grep -q '^e2ea' && ok "who liệt kê watcher" || bad "who"
+w=$($B who); grep -q '^e2ea' <<<"$w" && ok "who liệt kê watcher" || bad "who"
 
 # 4. history giải mã
 h=$($B history e2ea 5); grep -q 'hỏi' <<<"$h" && ok "history giải mã" || bad "history"
@@ -54,6 +54,27 @@ grep -q '\[INFO\]' "$T/c.out" && ok "tin treo (đọc chưa ACK) được giao l
 $B send -t BADtype x y "s" <<<"" >/dev/null 2>&1 && bad "từ chối TYPE sai" || ok "từ chối TYPE sai"
 $B send -t INFO "Bad Name" y "s" <<<"" >/dev/null 2>&1 && bad "từ chối NAME sai" || ok "từ chối NAME sai"
 $B doctor >/dev/null 2>&1 && ok "doctor" || bad "doctor"
+
+# 7. Nhóm A: status/team
+$B team add e2ew1 worker >/dev/null; $B team add e2emgr manager >/dev/null
+$B status set e2ew1 busy -k T-9 -m "việc thử ✓" -w review >/dev/null
+st=$($B status e2ew1); grep -q 'busy?' <<<"$st" && grep -q 'T-9' <<<"$st" && grep -q 'review' <<<"$st" && ok "status: busy khai nhưng OFFLINE bị đánh dấu busy?" || { bad "status offline"; echo "$st"; }
+( timeout 25 $B watch e2ew1 >/dev/null 2>&1 & ); sleep 3
+st=$($B status e2ew1); grep -qE 'yes +busy ' <<<"$st" && ok "status: online khi có watcher" || { bad "status online"; echo "$st"; }
+tm=$($B team); grep -q 'ĐANG LÀM: e2ew1' <<<"$tm" && grep -q 'OFFLINE.*e2emgr' <<<"$tm" && ok "team: phân nhóm đang làm/offline" || { bad "team"; echo "$tm"; }
+$B status set e2ew1 idle >/dev/null; tm=$($B team); grep -q 'RẢNH.*e2ew1' <<<"$tm" && ok "team: idle+online = rảnh" || { bad "team rảnh"; echo "$tm"; }
+$B status set e2ew1 flying >/dev/null 2>&1 && bad "từ chối STATE sai" || ok "từ chối STATE sai"
+
+# 8. Nhóm B: task/board
+$B task new T-9 "mô tả có dấu ✓" >/dev/null && ok "task new" || bad "task new"
+$B task new T-9 "trùng" >/dev/null 2>&1 && bad "từ chối task trùng ID" || ok "từ chối task trùng ID"
+$B task assign T-9 e2ew1 | grep -q 'đã gửi TASK' && ok "task assign gửi TASK" || bad "task assign gửi TASK"
+bd=$($B board); grep -qE 'T-9 +assigned +e2ew1\(on' <<<"$bd" && ok "board: assigned + trạng thái assignee" || { bad "board assigned"; echo "$bd"; }
+$B task move T-9 review >/dev/null; bd=$($B board); grep -qE 'T-9 +review' <<<"$bd" && ok "task move review" || { bad "task move review"; echo "$bd"; }
+$B task move T-9 flying >/dev/null 2>&1 && bad "từ chối STATUS task sai" || ok "từ chối STATUS task sai"
+$B task "done" T-9 >/dev/null; bd=$($B board); grep -q 'T-9' <<<"$bd" && bad "board ẩn task done" || ok "board ẩn task done"
+bd=$($B board --all); grep -q 'T-9' <<<"$bd" && ok "board --all hiện task done" || bad "board --all"
+lg=$($B log 30); grep -q 'task-assign T-9' <<<"$lg" && grep -q 'task-move T-9 review -> done' <<<"$lg" && ok "log nhật ký ghi task" || { bad "log"; echo "$lg"; }
 
 echo "== $pass PASS, $fail FAIL"
 [ $fail -eq 0 ]

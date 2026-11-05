@@ -2,7 +2,7 @@
 # claude-session-bus v2 — liên lạc liên phiên Claude qua Redis Streams.
 # Dùng: claude-session-bus help
 set -uo pipefail
-CSB_VERSION=2.0.0
+CSB_VERSION=2.1.0
 ENV_FILE="${BUS_ENV:-$HOME/.config/claude-session-bus/env}"
 [ -r "$ENV_FILE" ] || { echo "Thiếu $ENV_FILE — chạy scripts/install.sh trước" >&2; exit 2; }
 # shellcheck disable=SC1090
@@ -23,7 +23,7 @@ valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; }
 ensure_group() { rc XGROUP CREATE "bus:inbox:$1" g 0 MKSTREAM >/dev/null 2>&1 || true; }
 
 cmd_send() {
-  local type=INFO task="" opt
+  local type=INFO task="" opt; OPTIND=1
   while getopts "t:k:" opt; do
     case $opt in t) type=$OPTARG ;; k) task=$OPTARG ;; *) return 1 ;; esac
   done
@@ -109,12 +109,184 @@ cmd_doctor() {
   [ $ok = 1 ] && echo "OK  doctor v$CSB_VERSION" || return 1
 }
 
+# ───────────── Nhóm A: trạng thái realtime + roster ─────────────
+LOG_FIELDS=" ts actor event target details "
+STATES=" idle busy blocked off "
+TASK_STATUSES=" open assigned review verify done "
+now() { date +%s; }
+actor() { echo "${CSB_NAME:-${USER:-unknown}}"; }
+human_age() {
+  local s=${1:-0}; [[ "$s" =~ ^[0-9]+$ ]] || { echo "-"; return; }
+  if [ "$s" -lt 90 ]; then echo "${s}s"; elif [ "$s" -lt 5400 ]; then echo "$((s/60))m"
+  elif [ "$s" -lt 172800 ]; then echo "$((s/3600))h$(((s%3600)/60))m"; else echo "$((s/86400))d"; fi
+}
+trunc() { local s=$1 n=${2:-60}; [ "${#s}" -gt "$n" ] && s="${s:0:$((n-1))}…"; printf %s "$s"; }
+is_online() { [ "$(rc EXISTS "bus:watch:$1")" = "1" ]; }
+table() { if command -v column >/dev/null; then column -t -s $'\t'; else cat; fi; }
+# Nhật ký vĩnh viễn (không MAXLEN): ai làm gì, lúc nào.
+log_event() { rc XADD bus:log '*' ts "$(date -Is)" actor "$1" event "$2" target "$3" details "$(printf %s "${4:-}" | b64)" >/dev/null; }
+
+cmd_status_set() { # status set NAME STATE [-k TASK] [-m TITLE] [-w WAIT] [-n NOTE]
+  local name=${1:?thiếu NAME} st=${2:?thiếu STATE (idle|busy|blocked|off)}; shift 2
+  valid_name "$name" || { echo "NAME không hợp lệ" >&2; return 1; }
+  case "$STATES" in *" $st "*) ;; *) echo "STATE phải thuộc:$STATES" >&2; return 1 ;; esac
+  local task="" title="" wait="" note="" opt; OPTIND=1
+  while getopts "k:m:w:n:" opt; do
+    case $opt in k) task=$OPTARG ;; m) title=$OPTARG ;; w) wait=$OPTARG ;; n) note=$OPTARG ;; *) return 1 ;; esac
+  done
+  [[ -z "$wait" || "$wait" =~ ^[a-z][a-z0-9-]{0,23}$ ]] || { echo "WAIT dạng chữ thường (vd review, verify, commit, boss, slot)" >&2; return 1; }
+  [ "$st" = idle ] || [ "$st" = off ] && { task=""; title=""; wait=""; }
+  [ "$st" = busy ] && [ -z "$task" ] && echo "cảnh báo: busy nên kèm -k TASK_ID" >&2
+  local -a o; mapfile -t o < <(rc HMGET "bus:status:$name" state task since)
+  local since; since=$(now)
+  if [ "${o[0]:-}" = "$st" ] && [ "${o[1]:-}" = "$task" ] && [ -n "${o[2]:-}" ]; then since=${o[2]}; fi
+  rc HSET "bus:status:$name" state "$st" task "$task" title "$(printf %s "$title" | b64)" \
+     wait "$wait" note "$(printf %s "$note" | b64)" since "$since" updated "$(now)" >/dev/null
+  log_event "$name" status "$name" "state=$st task=$task wait=$wait title=$title"
+  echo "status $name = $st${task:+ task=$task}${wait:+ wait=$wait}"
+}
+
+status_row() { # in: NAME -> TSV: NAME ROLE ONLINE STATE TASK SINCE WAIT TITLE  (đặt vào biến ROW)
+  local n=$1 role on="no"; local -a o
+  role=$(rc HGET bus:members "$n"); [ -n "$role" ] || role="?"
+  is_online "$n" && on="yes"
+  mapfile -t o < <(rc HMGET "bus:status:$n" state task title wait since updated)
+  local st=${o[0]:-} ; [ -n "$st" ] || st="unknown"
+  local since="-"; [ -n "${o[4]:-}" ] && since=$(human_age $(($(now)-${o[4]})))
+  local title; title=$(printf %s "${o[2]:-}" | unb64)
+  # Trạng thái tự khai không đáng tin khi phiên không canh: đánh dấu.
+  [ "$on" = no ] && [ "$st" != off ] && [ "$st" != unknown ] && st="$st?"
+  ROW="$n"$'\t'"$role"$'\t'"$on"$'\t'"$st"$'\t'"${o[1]:--}"$'\t'"$since"$'\t'"${o[3]:--}"$'\t'"$(trunc "${title:--}" 50)"
+}
+
+cmd_status() {
+  if [ "${1:-}" = set ]; then shift; cmd_status_set "$@"; return; fi
+  local n=${1:?thiếu NAME}; valid_name "$n" || { echo "NAME không hợp lệ" >&2; return 1; }
+  ROW=""; status_row "$n"
+  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tTITLE\n%s\n' "$ROW"; } | table
+  local note; note=$(rc HGET "bus:status:$n" note | unb64); [ -n "$note" ] && echo "note: $note"
+  echo "chưa đọc: $(cmd_pending "$n")"
+  return 0
+}
+
+cmd_team() {
+  case "${1:-}" in
+    add) shift; local n=${1:?thiếu NAME} r=${2:-worker}; valid_name "$n" || { echo "NAME không hợp lệ" >&2; return 1; }
+         rc HSET bus:members "$n" "$r" >/dev/null; log_event "$(actor)" team-add "$n" "role=$r"; echo "team + $n ($r)"; return ;;
+    rm)  shift; local n=${1:?thiếu NAME}; rc HDEL bus:members "$n" >/dev/null; log_event "$(actor)" team-rm "$n" ""; echo "team - $n"; return ;;
+  esac
+  local -a names=(); local n
+  while read -r n; do [ -n "$n" ] && names+=("$n"); done < <({ rc HKEYS bus:members; rc --scan --pattern 'bus:watch:*' | sed 's/^bus:watch://'; } | sort -u)
+  [ ${#names[@]} -gt 0 ] || { echo "(đội trống: claude-session-bus team add NAME ROLE)"; return 0; }
+  local idle="" busy="" blocked="" off="" unk="" st on rows=""
+  for n in "${names[@]}"; do
+    ROW=""; status_row "$n"; rows+="$ROW"$'\n'
+    IFS=$'\t' read -r _ _ on st _ <<<"$ROW"
+    if [ "$on" = no ]; then off+=" $n"
+    else case "${st%\?}" in idle|unknown) idle+=" $n" ;; busy) busy+=" $n" ;; blocked) blocked+=" $n" ;; *) unk+=" $n" ;; esac; fi
+  done
+  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tTITLE\n'; printf '%s' "$rows"; } | table
+  echo
+  echo "RẢNH (online, idle/chưa khai):${idle:- -}"
+  echo "ĐANG LÀM:${busy:- -}"
+  echo "KẸT:${blocked:- -}"
+  echo "OFFLINE (không canh bus):${off:- -}"
+  [ -n "$unk" ] && echo "KHÁC:$unk"
+  return 0
+}
+
+# ───────────── Nhóm B: quản lý task ─────────────
+valid_task_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; }
+task_exists() { [ "$(rc EXISTS "bus:task:$1")" = "1" ]; }
+
+cmd_task() {
+  local sub=${1:-}; shift || true
+  case "$sub" in
+    new)   local id=${1:?thiếu ID (vd HUB-3)} desc=${2:?thiếu mô tả}
+           valid_task_id "$id" || { echo "ID chỉ gồm chữ số . _ - (≤40)" >&2; return 1; }
+           [ "$(rc HSETNX "bus:task:$id" id "$id")" = "1" ] || { echo "task $id đã tồn tại" >&2; return 1; }
+           local t; t=$(now)
+           rc HSET "bus:task:$id" desc "$(printf %s "$desc" | b64)" status open assignee "" created "$t" updated "$t" creator "$(actor)" >/dev/null
+           rc ZADD bus:tasks "$t" "$id" >/dev/null
+           log_event "$(actor)" task-new "$id" "$desc"; echo "task $id = open" ;;
+    assign) local id=${1:?thiếu ID} to=${2:?thiếu NAME} notify=1; [ "${3:-}" = "--no-notify" ] && notify=0
+           task_exists "$id" || { echo "không có task $id" >&2; return 1; }
+           valid_name "$to" || { echo "NAME không hợp lệ" >&2; return 1; }
+           local cur; cur=$(rc HGET "bus:task:$id" status)
+           [ "$cur" = "done" ] && { echo "task $id đã done" >&2; return 1; }
+           [ "$cur" = open ] && cur=assigned
+           rc HSET "bus:task:$id" assignee "$to" status "$cur" updated "$(now)" >/dev/null
+           log_event "$(actor)" task-assign "$id" "to=$to"
+           echo "task $id → $to ($cur)"
+           if [ $notify = 1 ]; then
+             local d; d=$(rc HGET "bus:task:$id" desc | unb64)
+             printf 'id: %s\ntitle: %s\n(giao qua claude-session-bus; chi tiết theo phong bì TASK nếu manager gửi thêm)\n' "$id" "$d" \
+               | cmd_send -t TASK -k "$id" "$to" "$(actor)" "[TASK] $id — $(trunc "$d" 80)" >/dev/null && echo "đã gửi TASK cho $to"
+           fi ;;
+    move)  local id=${1:?thiếu ID} st=${2:?thiếu STATUS}
+           task_exists "$id" || { echo "không có task $id" >&2; return 1; }
+           case "$TASK_STATUSES" in *" $st "*) ;; *) echo "STATUS phải thuộc:$TASK_STATUSES" >&2; return 1 ;; esac
+           local old; old=$(rc HGET "bus:task:$id" status)
+           [ "$old" = "done" ] && [ "$st" != "done" ] && echo "cảnh báo: mở lại task đã done" >&2
+           rc HSET "bus:task:$id" status "$st" updated "$(now)" >/dev/null
+           log_event "$(actor)" task-move "$id" "$old -> $st"; echo "task $id: $old → $st" ;;
+    done)  cmd_task move "${1:?thiếu ID}" "done" ;;
+    show)  local id=${1:?thiếu ID}; task_exists "$id" || { echo "không có task $id" >&2; return 1; }
+           local -a o; mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated creator)
+           echo "task:     $id"; echo "status:   ${o[0]}"; echo "assignee: ${o[1]:--}"
+           echo "desc:     $(printf %s "${o[2]}" | unb64)"
+           echo "created:  $(human_age $(($(now)-${o[3]}))) trước (bởi ${o[5]:-?})"; echo "updated:  $(human_age $(($(now)-${o[4]}))) trước" ;;
+    *) echo "usage: task new ID \"mô tả\" | assign ID NAME [--no-notify] | move ID STATUS | done ID | show ID  (STATUS:$TASK_STATUSES)" >&2; return 1 ;;
+  esac
+}
+
+cmd_board() {
+  local all=0; [ "${1:-}" = "--all" ] && all=1
+  local -a ids o; mapfile -t ids < <(rc ZRANGE bus:tasks 0 -1)
+  local id shown=0 st
+  {
+    printf 'TASK\tSTATUS\tASSIGNEE\tAGE\tUPDATED\tDESC\n'
+    for id in "${ids[@]}"; do
+      [ -n "$id" ] || continue
+      mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated)
+      st=${o[0]}; [ "$st" = "done" ] && [ $all = 0 ] && continue
+      local asg="-"
+      if [ -n "${o[1]:-}" ]; then
+        local ost; ost=$(rc HGET "bus:status:${o[1]}" state); is_online "${o[1]}" && asg="${o[1]}(on${ost:+,$ost})" || asg="${o[1]}(OFF)"
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$asg" "$(human_age $(($(now)-${o[3]})))" "$(human_age $(($(now)-${o[4]})))" "$(trunc "$(printf %s "${o[2]}" | unb64)" 60)"
+      shown=$((shown+1))
+    done
+  } | table
+  [ $shown -eq 0 ] && echo "(không có task đang mở)"
+  return 0
+}
+
+cmd_log() { # log [N] — nhật ký vĩnh viễn (mới nhất trước)
+  local n=${1:-20} id k; local -a L; declare -A F
+  mapfile -t L < <(rc XREVRANGE bus:log + - COUNT "$n")
+  local i=0
+  while [ $i -lt ${#L[@]} ]; do
+    id=${L[$i]}; i=$((i+1)); F=()
+    while [ $i -lt ${#L[@]} ]; do
+      k=${L[$i]}
+      case "$LOG_FIELDS" in *" $k "*) F[$k]=${L[$((i+1))]:-}; i=$((i+2)) ;; *) break ;; esac
+    done
+    echo "${F[ts]:-} ${F[actor]:-?} ${F[event]:-?} ${F[target]:-} $(printf %s "${F[details]:-}" | unb64)"
+  done
+}
+
 case "${1:-help}" in
   send) shift; cmd_send "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   history) shift; cmd_history "$@" ;;
   who) cmd_who ;;
   pending) shift; cmd_pending "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  team) shift; cmd_team "$@" ;;
+  task) shift; cmd_task "$@" ;;
+  board) shift; cmd_board "$@" ;;
+  log) shift; cmd_log "$@" ;;
   doctor) cmd_doctor ;;
   version) echo "$CSB_VERSION" ;;
   *) cat >&2 <<USAGE
@@ -124,6 +296,12 @@ claude-session-bus v$CSB_VERSION
   history NAME [N]  # N tin gần nhất (đã giải mã)
   who               # ai đang canh
   pending NAME      # số tin chưa đọc / đang treo
+  status set NAME idle|busy|blocked|off [-k TASK] [-m "tên việc"] [-w review|verify|commit|boss|slot] [-n ghi chú]
+  status NAME       # online/off, state, đang làm gì, từ bao lâu, đợi gì
+  team              # cả đội: ai rảnh/đang làm/kẹt/offline;  team add NAME ROLE | team rm NAME
+  task new ID "mô tả" | assign ID NAME [--no-notify] | move ID open|assigned|review|verify|done | done ID | show ID
+  board [--all]     # task đang mở (open→assigned→review→verify→done)
+  log [N]           # nhật ký vĩnh viễn (status/task/team)
   doctor            # tự kiểm tra kết nối + giao tin offline
 TYPE: $TYPES
 USAGE
