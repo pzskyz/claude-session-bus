@@ -59,7 +59,7 @@ Trạng thái tự khai chỉ đáng tin khi worker **đang canh** bus: offline 
 
 ```
 .claude-plugin/        plugin.json, marketplace.json
-skills/claude-session-bus/    SKILL.md, references/ (PROTOCOL, ROLES, DISPATCH, SECURITY, TROUBLESHOOTING), templates/, scripts/claude-session-bus
+skills/claude-session-bus/    SKILL.md, references/ (PROTOCOL, ROLES, DISPATCH, REVIEWER-GATE, LESSONS, SECURITY, TROUBLESHOOTING), templates/ (CHI-DAN-WATCH, POLICY, ROSTER, BOARD, TASK, REVIEW, *-prompt), scripts/claude-session-bus
 scripts/               install.sh, uninstall.sh
 docker/compose.yml     cách dựng bus bằng compose
 tests/e2e.sh           kiểm thử đầu-cuối (container + HOME tạm, không đụng bus thật)

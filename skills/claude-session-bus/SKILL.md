@@ -19,6 +19,9 @@ Chưa cài → chạy `scripts/install.sh` của repo (xem README). Máy khác k
 
 ## 1. Mỗi phiên làm 3 việc khi bắt đầu
 
+> **Quy tắc nền:** mỗi phiên **tự canh inbox của chính mình** (`watch <NAME>`) và tự xử lý, không đợi ai nhắc. Manager chỉ canh inbox của manager + xem `team`/`board`/`log`, không đọc/đáp hộ inbox worker. Reviewer như worker nhưng on-demand (không bắt buộc online). Chỉ dẫn "tự canh" cho phiên mới: `templates/CHI-DAN-WATCH.md`.
+
+
 1. **Chốt NAME** của mình (a-z, 0-9, `_`, `-`, ≤32 ký tự, ví dụ `manager`, `w1`, `reviewer`). Hỏi user nếu chưa rõ; ghi vào memory/CLAUDE.md của dự án để phiên sau dùng lại.
 2. **Bật canh inbox** bằng Monitor (timeout tối đa 1800000 ms; hết hạn thì bật lại, tin gửi lúc đó vẫn còn trong hàng đợi):
    `claude-session-bus watch <NAME>` — mỗi tin là một khối `MSG <id> [TYPE] task=.. from=.. reply_to=.. | tiêu đề`.
@@ -69,6 +72,9 @@ claude-session-bus log [N]           # nhật ký vĩnh viễn
 - Điều phối nhiều worker → `references/ROLES.md` (mục Manager) và `references/DISPATCH.md`
 - Làm việc được giao → `references/ROLES.md` (mục Worker)
 - Review code → `references/ROLES.md` (mục Reviewer)
-- Cổng reviewer (cho/ không cho gộp khi reviewer offline) → `references/DISPATCH.md` mục Reviewer gate, `templates/POLICY.md`
+- Cổng reviewer (online/offline, "chờ audit") → `references/REVIEWER-GATE.md`
+- Quy trình nghe trạng thái + phân phối của manager → `references/DISPATCH.md`
+- Chỉ dẫn cho worker mới tự canh inbox → `templates/CHI-DAN-WATCH.md`; chính sách dự án → `templates/POLICY.md`
+- Ví dụ/bài học thực tế → `references/LESSONS.md`
 - Mẫu tin/prompt khởi động phiên mới → `templates/`
 - Lỗi thường gặp → `references/TROUBLESHOOTING.md`

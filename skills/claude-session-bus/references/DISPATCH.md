@@ -62,12 +62,17 @@ Chống ping-pong: không hồi đáp ACK/STATUS/DONE/INFO. Hai bên không trao
 - Reviewer trả `REVIEW` cho **tác giả và manager** cùng lúc. Kết luận ghi ở subject.
 - Manager chỉ gộp khi có `REVIEW … ĐẠT` (hoặc chủ động chấp nhận rủi ro và ghi lý do vào board).
 
-## Reviewer gate (chính sách tuỳ dự án, chi tiết `templates/POLICY.md`)
+## Reviewer gate
 
-Dự án có thể chỉ định một reviewer làm **cổng chất lượng** (ví dụ `reviewer`):
-- Reviewer **online** (`status`/`team` thấy đang canh): gửi `REVIEW-REQ` và **đợi** `REVIEW`; chỉ gộp khi `ĐẠT`.
-- Reviewer **offline**: không chặn dòng việc. Đội tự review + verify như thường, đánh dấu task `chờ audit <reviewer>` trên board (`task move` giữ ở `verify`, ghi chú trong tin DONE); reviewer audit khi quay lại và gửi `REVIEW`, phát hiện lỗi thì mở task sửa.
-- Mọi finding của reviewer gửi **tác giả và manager** (ROLES.md).
+Reviewer là worker on-demand, không bắt buộc online. Online thì review chặn trước khi gộp; offline thì hai worker khác review + verify và ghi "chờ audit". Chi tiết và điều kiện: `REVIEWER-GATE.md`.
+
+## Vòng lặp nghe-và-phân-phối của manager
+
+1. `claude-session-bus team` → ai RẢNH, ai KẸT, ai OFFLINE.
+2. Có người rảnh và có việc trong hàng đợi → `task assign <ID> <NAME>` ngay.
+3. Có người kẹt → xử lý `BLOCKED` trước khi giao việc mới.
+4. `board` → task quá lâu không đổi trạng thái thì hỏi người làm (một tin) hoặc đổi người.
+5. Ghi vào board/log của dự án; bus chỉ là kênh.
 
 ## Dùng lệnh task/board để chạy vòng đời
 

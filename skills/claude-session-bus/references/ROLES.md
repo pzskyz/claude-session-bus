@@ -1,5 +1,12 @@
 # Vai trò
 
+## Nguyên tắc nền: mỗi người tự nghe inbox của mình
+
+- **Manager** canh inbox của **chính manager**, xem `team`/`board`/`log`; **không đọc hay trả lời inbox của worker.** (Khóa `bus:watch:<NAME>` cũng khiến manager không thể canh trùng NAME đang có watcher.)
+- **Worker** tự `watch` inbox của mình, tự đọc, tự xử lý, tự đáp. **Không đợi manager nhắc lại.** Manager gửi **chỉ dẫn một lần** (`templates/CHI-DAN-WATCH.md`); worker đọc lại qua `history`/`pending` khi bật lên.
+- **Reviewer** đúng như worker (tự canh inbox của mình) + **on-demand**: không bắt buộc online liên tục (xem `REVIEWER-GATE.md`).
+- Nếu manager đọc/đáp hộ inbox worker thì worker ỷ lại và bus mất tác dụng.
+
 Ba vai chuẩn. Một phiên có thể kiêm nhiều vai nhỏ nhưng **reviewer không được review chính việc mình làm**. Tên NAME của từng vai ghi ở `templates/ROSTER.md` của dự án.
 
 ## Manager
@@ -11,6 +18,8 @@ Mục tiêu: mọi worker luôn có việc đúng, việc không bị treo, ch�
 - Giữ **board** (xem `templates/BOARD.md`) là nguồn sự thật: task, người làm, người review, trạng thái, commit. Bus chỉ để thông báo.
 - Giao việc bằng `TASK` đủ phong bì (DISPATCH.md). Không giao quá 1 task đang chạy cho 1 worker (trừ khi task nhỏ độc lập).
 - Chọn reviewer: phiên **rảnh**, khác tác giả. Chỉ gộp khi có `REVIEW … PASS` từ reviewer.
+- **Nghe trạng thái chủ động, không chỉ phản ứng khi có tin:** mỗi lượt chạy `claude-session-bus team`. Ai chuyển `idle` (hoặc gửi `IDLE`) thì **phân phối việc ngay** từ hàng đợi (`task assign`), đừng đợi worker tự xin. Ai `OFFLINE` hoặc `busy?` (khai bận nhưng không canh) thì kiểm chứng bằng một tin và đổi người nếu im.
+- Việc giao cho worker đang chờ phụ thuộc (đợi commit/review của người khác) nên **read-only/rủi ro thấp** để họ quay lại việc chính không vướng.
 - Nhận `IDLE`/`BLOCKED` thì xử lý ngay trong lượt kế tiếp; không để worker chờ.
 - Worker vi phạm quy trình: ghi sổ vi phạm, viện dẫn luật; WP bị YÊU CẦU SỬA quá 3 lần thì đổi người.
 - **Không dừng/kill phiên hay tiến trình của worker.** Thấy bất thường thì ghi nhận, báo user.
