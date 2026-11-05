@@ -13,7 +13,7 @@ cleanup() { docker rm -f "$CSB_CONTAINER" >/dev/null 2>&1; docker volume rm "$CS
 trap cleanup EXIT
 
 "$HERE/scripts/install.sh" --skill "$T/claude" >"$T/install.log" 2>&1 && ok "install.sh" || { bad "install.sh"; cat "$T/install.log"; exit 1; }
-[ -f "$T/claude/skills/session-bus/SKILL.md" ] && ok "skill được chép" || bad "skill được chép"
+[ -f "$T/claude/skills/claude-session-bus/SKILL.md" ] && ok "skill được chép" || bad "skill được chép"
 [ "$(stat -c %a "$HOME/.config/claude-session-bus/env")" = 600 ] && ok "env chmod 600" || bad "env chmod 600"
 B=claude-session-bus
 

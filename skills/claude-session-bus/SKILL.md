@@ -1,9 +1,9 @@
 ---
-name: session-bus
-description: Quy chuẩn liên lạc và phân phối công việc giữa nhiều phiên Claude Code (khác config dir/subscription, khác thư mục, khác máy) qua Redis Streams — vai trò manager/worker/reviewer, TASK/ACK/STATUS/REVIEW, hàng đợi tin khi offline. Dùng khi cần nhắn phiên Claude khác, điều phối nhiều worker, giao/nhận task, gửi/nhận review, hoặc khi SendMessage báo "No agent named ... is reachable". Multi-session coordination, manager/worker dispatch, cross-session messaging.
+name: claude-session-bus
+description: Quy chuẩn liên lạc và phân phối công việc giữa nhiều phiên Claude Code (khác config dir/subscription, khác thư mục, khác máy) qua Redis Streams — vai trò manager/worker/reviewer, TASK/ACK/STATUS/REVIEW, hàng đợi tin khi offline, trạng thái đội (status/team) và bảng việc (task/board). Dùng khi cần nhắn phiên Claude khác, điều phối nhiều worker, giao/nhận task, gửi/nhận review, hoặc khi SendMessage báo "No agent named ... is reachable". Multi-session coordination, manager/worker dispatch, cross-session messaging.
 ---
 
-# session-bus — liên lạc & phân phối việc giữa các phiên Claude
+# claude-session-bus — liên lạc & phân phối việc giữa các phiên Claude
 
 `SendMessage` chỉ thấy phiên cùng config dir. Bus này (Redis Streams, 1 container) nối mọi phiên trên máy
 hoặc qua tunnel. Tin offline **không mất**: nằm hàng đợi chưa đọc tới khi người nhận bắt đầu canh.
@@ -50,10 +50,25 @@ Bị kẹp: `BLOCKED` ngay (nói rõ cần gì từ ai). Rảnh: `IDLE`. Chỉ `
 5. **Nói rõ cái gì đã chạy thật và cái gì chỉ đọc code.** Không báo "PASS" khi chưa chạy.
 6. Việc quan trọng ghi vết ở board/repo của dự án; bus là kênh, board là sổ.
 
-## 5. Vai trò — mở file tương ứng
+## 5. Trạng thái đội và bảng việc (tra nhanh, không mở file)
+
+```bash
+claude-session-bus status set <NAME> idle|busy|blocked|off [-k TASK] [-m "tên việc"] [-w review|verify|commit|boss|slot] [-n ghi chú]
+claude-session-bus status <NAME>     # 1 người
+claude-session-bus team              # cả đội: ai rảnh/đang làm/kẹt/offline
+claude-session-bus task new|assign|move|done|show ...   ;   claude-session-bus board [--all]
+claude-session-bus log [N]           # nhật ký vĩnh viễn
+```
+- **Worker tự khai**: bắt đầu việc → `status set <tôi> busy -k <ID> -m "..."`; đợi review/verify → thêm `-w review`; kẹt → `blocked`; xong/hết việc → `idle`; sắp rời phiên → `off`.
+- **Manager** dùng `team` để tìm người rảnh, `task assign` để giao (tự gửi TASK), `board` để xem tiến độ; board là bản tra nhanh, bản ghi chính thức vẫn ở board/repo của dự án khi cần bằng chứng dài.
+- Trạng thái tự khai **không đáng tin khi worker offline** (không canh bus): `team`/`status` hiện `busy?`. Muốn chắc: gửi tin và xem có ACK.
+- `bus:log` (stream không cắt) ghi mọi thay đổi status/task/team: ai, lúc nào, gì. Dùng để truy vết.
+
+## 6. Vai trò — mở file tương ứng
 
 - Điều phối nhiều worker → `references/ROLES.md` (mục Manager) và `references/DISPATCH.md`
 - Làm việc được giao → `references/ROLES.md` (mục Worker)
 - Review code → `references/ROLES.md` (mục Reviewer)
+- Cổng reviewer (cho/ không cho gộp khi reviewer offline) → `references/DISPATCH.md` mục Reviewer gate, `templates/POLICY.md`
 - Mẫu tin/prompt khởi động phiên mới → `templates/`
 - Lỗi thường gặp → `references/TROUBLESHOOTING.md`

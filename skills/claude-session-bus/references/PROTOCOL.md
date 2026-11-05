@@ -12,6 +12,10 @@ Liên máy: SSH tunnel/VPN (`ssh -L 6390:127.0.0.1:6390 host`), client đặt `B
 | `bus:inbox:<NAME>` | stream hộp thư của NAME (giữ ~5000 tin, `MAXLEN ~`) |
 | consumer group `g` | trạng thái đã đọc; tạo tại `0` khi gửi/canh lần đầu, nên tin offline được giao khi canh |
 | `bus:watch:<NAME>` | khóa watcher (TTL 90s, làm mới mỗi vòng ≤30s) = presence + đảm bảo 1 watcher/NAME |
+| `bus:status:<NAME>` | hash trạng thái tự khai: state, task, title(b64), wait, note(b64), since, updated |
+| `bus:members` | hash roster: NAME → role (`team add/rm`) |
+| `bus:task:<ID>` / `bus:tasks` | hash task (status, assignee, desc(b64), created, updated, creator) / zset theo thời gian tạo |
+| `bus:log` | stream nhật ký **không cắt**: ts, actor, event, target, details(b64) |
 
 Tin = entry stream: `from to type task subj(b64) body(b64) ts reply_to`.
 `reply_to` = id tin gốc (dây chuyền hội thoại). `task` = ID công việc (lọc theo task).

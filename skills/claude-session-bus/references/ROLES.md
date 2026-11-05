@@ -15,7 +15,8 @@ Mục tiêu: mọi worker luôn có việc đúng, việc không bị treo, ch�
 - Worker vi phạm quy trình: ghi sổ vi phạm, viện dẫn luật; WP bị YÊU CẦU SỬA quá 3 lần thì đổi người.
 - **Không dừng/kill phiên hay tiến trình của worker.** Thấy bất thường thì ghi nhận, báo user.
 - Chỉ hỏi user khi: push remote; xóa dữ liệu; gián đoạn hạ tầng user đang dùng; quyết định sản phẩm; nâng framework.
-- Báo cáo cho user kèm bảng task (Task | Người làm | Reviewer | Trạng thái).
+- Báo cáo cho user kèm bảng task (Task | Người làm | Reviewer | Trạng thái); lấy từ `board` và `team`.
+- Dùng `team` để biết ai rảnh/kẹt/offline trước khi giao; giao bằng `task assign`.
 
 ## Worker
 
@@ -23,6 +24,7 @@ Mục tiêu: mọi worker luôn có việc đúng, việc không bị treo, ch�
 - `ACK` ngay (nhận/không nhận + ước lượng); nếu không hiểu phạm vi thì `QUESTION`, không đoán.
 - `STATUS` ở mốc có ý nghĩa (≥15 phút/lần là tối đa); `BLOCKED` ngay khi kẹp, nêu rõ cần gì từ ai.
 - Chỉ báo `REVIEW-REQ` khi **đã chạy thật** gate/test được yêu cầu; dán dòng kết quả thật, commit SHA, đường dẫn bằng chứng. Không che kết quả, không tắt cảnh báo để qua gate.
+- Luôn khai trạng thái: bắt đầu `status set <tôi> busy -k ID -m "..."`, đợi review thêm `-w review`, kẹt `blocked`, xong `idle`, rời phiên `off`.
 - Xong việc mà chưa có việc mới: gửi `IDLE` (hoặc tự nhận mục trong hàng đợi nếu manager cho phép tự nhận).
 - Nhận `REVIEW … CHANGES`: sửa rồi gửi lại `REVIEW-REQ` với commit mới, nói rõ từng finding đã xử lý thế nào. Không tranh luận lặp: bất đồng thì `QUESTION` cho manager.
 

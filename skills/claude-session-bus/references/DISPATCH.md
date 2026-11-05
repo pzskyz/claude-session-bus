@@ -62,6 +62,23 @@ Chống ping-pong: không hồi đáp ACK/STATUS/DONE/INFO. Hai bên không trao
 - Reviewer trả `REVIEW` cho **tác giả và manager** cùng lúc. Kết luận ghi ở subject.
 - Manager chỉ gộp khi có `REVIEW … ĐẠT` (hoặc chủ động chấp nhận rủi ro và ghi lý do vào board).
 
+## Reviewer gate (chính sách tuỳ dự án, chi tiết `templates/POLICY.md`)
+
+Dự án có thể chỉ định một reviewer làm **cổng chất lượng** (ví dụ `reviewer`):
+- Reviewer **online** (`status`/`team` thấy đang canh): gửi `REVIEW-REQ` và **đợi** `REVIEW`; chỉ gộp khi `ĐẠT`.
+- Reviewer **offline**: không chặn dòng việc. Đội tự review + verify như thường, đánh dấu task `chờ audit <reviewer>` trên board (`task move` giữ ở `verify`, ghi chú trong tin DONE); reviewer audit khi quay lại và gửi `REVIEW`, phát hiện lỗi thì mở task sửa.
+- Mọi finding của reviewer gửi **tác giả và manager** (ROLES.md).
+
+## Dùng lệnh task/board để chạy vòng đời
+
+| Bước | Lệnh |
+|---|---|
+| Đăng việc | `task new ID "mô tả"` (open) |
+| Giao | `task assign ID NAME` (assigned + gửi TASK) |
+| Chờ review / verify | `task move ID review` / `task move ID verify` |
+| Chốt | `task done ID` |
+| Xem | `board`, `board --all`, `task show ID`, `log` |
+
 ## Việc nên có ở dự án (xem templates)
 
 `ROSTER.md` (ai là NAME gì, làm gì, quyền tự nhận), `BOARD.md` (bảng task), sổ vi phạm tuỳ chọn, thư mục `evidence/` cho bằng chứng dài.

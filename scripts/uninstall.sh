@@ -7,7 +7,7 @@ while [ $# -gt 0 ]; do
   case "$1" in --purge) PURGE=1 ;; --skill) SKILL_DIRS+=("$2"); shift ;; *) echo "tham số lạ: $1" >&2; exit 1 ;; esac; shift
 done
 rm -f "$HOME/.local/bin/claude-session-bus"
-for d in "${SKILL_DIRS[@]:-}"; do [ -n "$d" ] && rm -rf "$d/skills/session-bus"; done
+for d in "${SKILL_DIRS[@]:-}"; do [ -n "$d" ] && rm -rf "$d/skills/claude-session-bus"; done
 if [ $PURGE = 1 ]; then
   CONTAINER="${CSB_CONTAINER:-claude-session-bus}"; VOLUME="${CSB_VOLUME:-claude-session-bus-data}"
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true

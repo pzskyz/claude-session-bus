@@ -1,10 +1,10 @@
 {
   "name": "claude-session-bus",
-  "description": "Marketplace chứa plugin session-bus: liên lạc và điều phối nhiều phiên Claude Code.",
+  "description": "Marketplace chứa plugin claude-session-bus: liên lạc và điều phối nhiều phiên Claude Code.",
   "owner": { "name": "claude-session-bus" },
   "plugins": [
     {
-      "name": "session-bus",
+      "name": "claude-session-bus",
       "description": "Bus liên phiên Claude (Redis Streams) + quy chuẩn manager/worker/reviewer và phân phối công việc.",
       "source": "./"
     }

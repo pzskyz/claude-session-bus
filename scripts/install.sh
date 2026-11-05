@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cài claude-session-bus: container Redis + client + (tuỳ chọn) skill.
 #   scripts/install.sh [--skill [DIR]] [--no-container] [--port N] [--container NAME]
-#     --skill [DIR]    chép skill vào DIR/skills/session-bus (mặc định $CLAUDE_CONFIG_DIR hoặc ~/.claude); lặp được nhiều lần
+#     --skill [DIR]    chép skill vào DIR/skills/claude-session-bus (mặc định $CLAUDE_CONFIG_DIR hoặc ~/.claude); lặp được nhiều lần
 #     --no-container   chỉ cài client/skill (dùng bus ở máy khác: sửa ~/.config/claude-session-bus/env, BUS_REMOTE=1)
 # Biến môi trường: CSB_CONTAINER (claude-session-bus) CSB_PORT (6390) CSB_VOLUME (claude-session-bus-data)
 set -euo pipefail
@@ -56,12 +56,12 @@ fi
 
 echo "== 3/4 skill + client"
 mkdir -p "$BIN_DIR"
-CLIENT_SRC="$HERE/skills/session-bus/scripts/claude-session-bus"
+CLIENT_SRC="$HERE/skills/claude-session-bus/scripts/claude-session-bus"
 for d in "${SKILL_DIRS[@]:-}"; do
   [ -n "$d" ] || continue
-  mkdir -p "$d/skills"; rm -rf "$d/skills/session-bus"; cp -a "$HERE/skills/session-bus" "$d/skills/session-bus"
-  echo "   skill → $d/skills/session-bus"
-  CLIENT_SRC="$d/skills/session-bus/scripts/claude-session-bus"
+  mkdir -p "$d/skills"; rm -rf "$d/skills/claude-session-bus"; cp -a "$HERE/skills/claude-session-bus" "$d/skills/claude-session-bus"
+  echo "   skill → $d/skills/claude-session-bus"
+  CLIENT_SRC="$d/skills/claude-session-bus/scripts/claude-session-bus"
 done
 ln -sfn "$CLIENT_SRC" "$BIN_DIR/claude-session-bus"
 echo "   client → $BIN_DIR/claude-session-bus"
@@ -71,4 +71,4 @@ echo "== 4/4 kiểm tra"
 "$BIN_DIR/claude-session-bus" doctor
 echo
 echo "Xong. Mỗi phiên Claude: chốt NAME rồi chạy Monitor 'claude-session-bus watch <NAME>'."
-echo "Cài plugin thay vì copy: /plugin marketplace add <đường-dẫn-hoặc-github>/claude-session-bus ; /plugin install session-bus@claude-session-bus"
+echo "Cài plugin thay vì copy: /plugin marketplace add <đường-dẫn-hoặc-github>/claude-session-bus ; /plugin install claude-session-bus@claude-session-bus"
