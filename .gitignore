@@ -1,0 +1,8 @@
+# Không bao giờ commit cấu hình/mật khẩu hoặc dữ liệu bus
+env
+*.env
+.env
+**/claude-session-bus/env
+*.log
+*.out
+/tmp/

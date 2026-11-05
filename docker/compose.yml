@@ -1,0 +1,17 @@
+# Thay thế cho scripts/install.sh khi muốn dùng compose.
+# Dùng: BUS_PASS=<mật khẩu> docker compose -f docker/compose.yml up -d
+# (đặt cùng BUS_PASS đó trong ~/.config/claude-session-bus/env)
+services:
+  claude-session-bus:
+    image: redis:7-alpine
+    container_name: claude-session-bus
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6390:6379"   # chỉ loopback; liên máy dùng SSH tunnel
+    volumes:
+      - claude-session-bus-data:/data
+    command: >
+      redis-server --requirepass ${BUS_PASS:?set BUS_PASS}
+      --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction
+volumes:
+  claude-session-bus-data:
