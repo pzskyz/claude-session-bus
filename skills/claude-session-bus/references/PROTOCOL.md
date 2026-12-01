@@ -11,7 +11,7 @@ Liên máy: SSH tunnel/VPN (`ssh -L 6390:127.0.0.1:6390 host`), client đặt `B
 |---|---|
 | `bus:inbox:<NAME>` | stream hộp thư của NAME (giữ ~5000 tin, `MAXLEN ~`) |
 | consumer group `g` | trạng thái đã đọc; tạo tại `0` khi gửi/canh lần đầu, nên tin offline được giao khi canh |
-| `bus:watch:<NAME>` | khóa watcher (TTL 90s, làm mới mỗi vòng ≤30s) = presence + đảm bảo 1 watcher/NAME |
+| `bus:watch:<NAME>` | khóa watcher `host:pid` (TTL 90s, làm mới mỗi vòng ≤30s) = presence + đảm bảo 1 watcher/NAME. Khóa do TIẾN TRÌNH giữ: watcher tự thoát+trả khóa khi mồ côi (cha đổi/stdout xóa), nhả khóa chỉ khi vẫn là của mình (EVAL so sánh), không đọc/ACK tin khi đã mất khóa; `reclaim NAME [--force]` để lấy lại |
 | `bus:status:<NAME>` | hash trạng thái tự khai: state, task, title(b64), wait, note(b64), since, updated |
 | `bus:members` | hash roster: NAME → role (`team add/rm`) |
 | `bus:task:<ID>` / `bus:tasks` | hash task (status, assignee, desc(b64), created, updated, creator) / zset theo thời gian tạo |

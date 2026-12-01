@@ -2,82 +2,417 @@
 # claude-session-bus v2 — liên lạc liên phiên Claude qua Redis Streams.
 # Dùng: claude-session-bus help
 set -uo pipefail
-CSB_VERSION=2.1.0
+CSB_VERSION=2.9.0
 ENV_FILE="${BUS_ENV:-$HOME/.config/claude-session-bus/env}"
 [ -r "$ENV_FILE" ] || { echo "Thiếu $ENV_FILE — chạy scripts/install.sh trước" >&2; exit 2; }
 # shellcheck disable=SC1090
 . "$ENV_FILE"
+# CSB_INTERNAL_FROM chỉ hợp lệ khi do CHÍNH script này đặt ngay trước một lời gọi hàm nội bộ (HELLO/WELCOME/…);
+# giá trị thừa kế từ môi trường bên ngoài bị bỏ và ghi log, để không dùng nó vượt kiểm FROM.
+if [ -n "${CSB_INTERNAL_FROM:-}" ]; then
+  echo "CẢNH BÁO: bỏ qua CSB_INTERNAL_FROM từ môi trường (chỉ dành cho lời gọi nội bộ của chính client)" >&2
+  EXT_INTERNAL_FROM=1; unset CSB_INTERNAL_FROM
+fi
+# Luật báo cáo (có thể chỉnh bằng biến môi trường): ACK ≤3p, STATUS ≤15p, rảnh >5p thì manager phải giao việc.
+ACK_SEC=${CSB_ACK_SEC:-180}; STATUS_SEC=${CSB_STATUS_SEC:-900}; IDLE_SEC=${CSB_IDLE_SEC:-300}
+REPORT_TYPES=" ACK STATUS BLOCKED QUESTION REVIEW-REQ DONE IDLE "
 KNOWN_FIELDS=" from to type task subj body ts reply_to "
-TYPES=" TASK ACK STATUS BLOCKED QUESTION ANSWER REVIEW-REQ REVIEW DONE IDLE INFO ALERT "
+TYPES=" TASK ACK STATUS BLOCKED QUESTION ANSWER REVIEW-REQ REVIEW DONE IDLE INFO ALERT HELLO WELCOME JOINED ROOM "
+JOIN_WELCOME_SEC=${CSB_JOIN_WELCOME_SEC:-120}   # bắt tay: không ai WELCOME trong 2p → ALERT
 
 rc() {
+  # BUS_USER (tuỳ chọn): đăng nhập bằng user ACL (vd 'team') thay vì 'default'; không đặt = hành vi cũ.
+  local -a user=(); [ -n "${BUS_USER:-}" ] && user=(--user "$BUS_USER")
   if [ -n "${BUS_CONTAINER:-}" ] && [ -z "${BUS_REMOTE:-}" ]; then
-    docker exec -i "$BUS_CONTAINER" redis-cli -a "$BUS_PASS" --no-auth-warning "$@"
+    docker exec -i "$BUS_CONTAINER" redis-cli "${user[@]}" -a "$BUS_PASS" --no-auth-warning "$@"
   else
-    redis-cli -h "${BUS_HOST:-127.0.0.1}" -p "${BUS_PORT:-6390}" -a "$BUS_PASS" --no-auth-warning "$@"
+    redis-cli -h "${BUS_HOST:-127.0.0.1}" -p "${BUS_PORT:-6390}" "${user[@]}" -a "$BUS_PASS" --no-auth-warning "$@"
   fi
 }
+# rc_safe CMD KEY ARG... — chạy lệnh đọc stream (XRANGE/XREVRANGE) qua Lua, thoát ký tự điều khiển và '\' trong MỌI giá trị thành \xNN.
+# Lý do: redis-cli in giá trị thô nên giá trị có xuống dòng làm lệch bộ phân tích theo dòng và sinh dòng giả (đã tái hiện: 'MSG MSG 5-5 …').
+# Giá trị bình thường (base64, tên, số) không đổi.
+ESC_LUA="local function esc(v) return (v:gsub('[%c\\\\]', function(c) return string.format('\\\\x%02x', c:byte()) end)) end local function fix(x) if x==false or type(x)=='number' then return x end if type(x)=='table' then local t={} for i,v in ipairs(x) do t[i]=fix(v) end return t else return esc(x) end end return fix(redis.call(ARGV[1], KEYS[1], unpack(ARGV, 2)))"
+# EVALSHA trước (không gửi lại ~1 KB Lua mỗi lần); NOSCRIPT (Redis mới khởi động/SCRIPT FLUSH) → EVAL, tự nạp lại.
+# Hằng SHA khớp ESC_LUA/MULTI_LUA — tests/run.sh kiểm bằng SCRIPT LOAD; sửa Lua mà quên SHA thì chỉ chậm hơn (EVAL), không sai.
+ESC_SHA=81060831324afbee1e5f57784856d2609f7aa595
+MULTI_SHA=947ea067d1459368a8bcb578b1e14e87e2e71cc3
+lua_run() { # lua_run SHA LUA NUMKEYS KEY... ARGV... — in đúng đầu ra của lệnh redis-cli
+  local sha=$1 lua=$2 out; shift 2
+  out=$(rc EVALSHA "$sha" "$@"; echo x); out=${out%x}
+  case "$out" in
+    *NOSCRIPT*) rc EVAL "$lua" "$@" ;;
+    *) printf %s "$out" ;;
+  esac
+}
+rc_safe() { local cmd=$1 key=$2; shift 2; lua_run "$ESC_SHA" "$ESC_LUA" 1 "$key" "$cmd" "$@"; }
+# rc_hmget_many "f1 f2 …" KEY… — HMGET các trường cho NHIỀU key trong MỘT lần gọi, giá trị đã thoát ký tự điều khiển; ra đúng (số trường × số key) dòng.
+MULTI_LUA="local function esc(v) return (v:gsub('[%c\\\\]', function(c) return string.format('\\\\x%02x', c:byte()) end)) end local out={} for i=1,#KEYS do local r=redis.call('HMGET',KEYS[i],unpack(ARGV)) for j=1,#ARGV do local v=r[j] if v==false then out[#out+1]='' else out[#out+1]=esc(v) end end end return out"
+rc_hmget_many() { local fields=$1; shift; [ $# -gt 0 ] || return 0; lua_run "$MULTI_SHA" "$MULTI_LUA" "$#" "$@" $fields; }
 b64() { base64 -w0; }
 unb64() { base64 -d 2>/dev/null; }
-valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; }
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_.@-]{0,47}$ ]]; }   # cho phép hậu tố repo: worker@plat
+# cur_profile_name — tên trên hồ sơ RIÊNG của phiên này (bus-session/<SESSION_ID> hoặc bus-name.d/<pid>); rỗng nếu chưa có.
+# KHÔNG đọc file chung .claude/bus-name (bị phiên khác cùng repo ghi đè).
+cur_profile_name() {
+  local top spf; top=$(git_top "$PWD"); spf=$(session_load "$top")
+  { [ -n "$spf" ] && [ -f "$spf" ]; } || spf="$top/.claude/bus-name.d/$(session_pid $$)"
+  [ -f "$spf" ] && pf_get "$spf" name
+}
+# cur_channel — channel của phiên hiện tại (tên repo hoặc default); CSB_CHANNEL ghi đè; rỗng = không rõ.
+cur_channel() {
+  [ -n "${CSB_CHANNEL:-}" ] && { echo "$CSB_CHANNEL"; return; }
+  local n; n=${CSB_NAME:-$(cur_profile_name)}; [ -n "$n" ] && chan_of "$n"
+}
+# in_claude_session — có tổ tiên tiến trình tên claude* (đang chạy trong phiên Claude Code).
+in_claude_session() { [ "${CSB_IN_CLAUDE:-}" = 0 ] && return 1; [ "${CSB_IN_CLAUDE:-}" = 1 ] && return 0; local p=$$ c i; for i in 1 2 3 4 5 6 7 8; do p=$(proc_ppid "$p"); { [ -n "$p" ] && [ "$p" != 1 ]; } || return 1; c=$(proc_comm "$p"); case "$c" in claude|claude-*) return 0 ;; esac; done; return 1; }
+# same_session_name NAME — NAME đang được watcher của CHÍNH phiên này giữ (một phiên có thể giữ nhiều tên/kênh).
+same_session_name() {
+  local n=$1 sp; sp=$(rc HGET "bus:wmeta:$n" spid </dev/null); [ -n "$sp" ] && [ "$sp" = "$(session_pid $$)" ]
+}
+# prepare_visibility NAME... — nạp MỘT LẦN (không gọi redis trong vòng lặp lọc): tập đang canh, hoạt động gần nhất,
+# người được giao việc chưa xong trong 24h. visible() chỉ đọc các biến này. (Gọi rc trong `while read` sẽ nuốt stdin của vòng lặp,
+# và gọi trong $(...) sẽ mất cache — hai lỗi đã gặp trên bus thật.)
+declare -gA VIS_ONLINE=() VIS_ACT=() VIS_TASKROW=() VIS_STAT=()
+declare -ga VIS_TASKIDS=()
+VIS_READY=0; VIS_TASKS=" "
+prepare_visibility() {
+  local n i t a u id; local -a out ids m; t=$(now); VIS_ONLINE=(); VIS_ACT=(); VIS_TASKS=" "
+  while read -r n; do valid_name "$n" && VIS_ONLINE[$n]=1; done < <(online_names </dev/null)
+  if [ $# -gt 0 ]; then
+    mapfile -t out < <(rc_hmget_many "active_at updated" $(for n in "$@"; do printf 'bus:status:%s ' "$n"; done))
+    i=0
+    for n in "$@"; do
+      a=0
+      for u in "${out[$i]:-}" "${out[$((i+1))]:-}"; do [[ "$u" =~ ^[0-9]+$ ]] && [ "$u" -gt "$a" ] && a=$u; done
+      VIS_ACT[$n]=$a; i=$((i+2))
+    done
+  fi
+  # Việc: MỘT lần gọi cho mọi task (pipeline), lưu cho cả overdue dùng lại (VIS_TASKIDS/VIS_TASKROW).
+  mapfile -t ids < <(rc ZRANGE bus:tasks 0 -1 </dev/null)
+  VIS_TASKIDS=(); VIS_TASKROW=()
+  local -a tout; local k=0
+  for id in "${ids[@]}"; do valid_task_id "$id" && VIS_TASKIDS+=("$id"); done
+  if [ ${#VIS_TASKIDS[@]} -gt 0 ]; then
+    mapfile -t tout < <(rc_hmget_many "assignee status assigned_at ack_at" $(for id in "${VIS_TASKIDS[@]}"; do printf 'bus:task:%s ' "$id"; done))
+    for id in "${VIS_TASKIDS[@]}"; do
+      m=("${tout[$k]:-}" "${tout[$((k+1))]:-}" "${tout[$((k+2))]:-}" "${tout[$((k+3))]:-}"); k=$((k+4))
+      VIS_TASKROW[$id]="${m[0]}"$'\037'"${m[1]}"$'\037'"${m[2]}"$'\037'"${m[3]}"
+      [ -n "${m[0]}" ] || continue; case "${m[1]}" in done|"") continue ;; esac
+      [[ "${m[2]}" =~ ^[0-9]+$ ]] && [ $((t-${m[2]})) -le 86400 ] && VIS_TASKS+="${m[0]} "
+    done
+  fi
+  # Trạng thái từng người: MỘT lần gọi (state since report_at updated task).
+  VIS_STAT=(); local -a sout; k=0
+  if [ $# -gt 0 ]; then
+    mapfile -t sout < <(rc_hmget_many "state since report_at updated task" $(for n in "$@"; do printf 'bus:status:%s ' "$n"; done))
+    for n in "$@"; do VIS_STAT[$n]="${sout[$k]:-}"$'\037'"${sout[$((k+1))]:-}"$'\037'"${sout[$((k+2))]:-}"$'\037'"${sout[$((k+3))]:-}"$'\037'"${sout[$((k+4))]:-}"; k=$((k+5)); done
+  fi
+  VIS_READY=1
+}
+# recent_name NAME — đang canh, hoặc status/active_at trong 24h (dữ liệu từ prepare_visibility).
+recent_name() {
+  [ -n "${VIS_ONLINE[$1]:-}" ] && return 0
+  local a=${VIS_ACT[$1]:-0}; [ "$a" -gt 0 ] && [ $(( $(now) - a )) -le 86400 ]
+}
+# visible NAME CHANNEL — hiển thị trong team/overdue: cùng kênh, HOẶC tên kênh khác nhưng đang hoạt động/vừa có việc.
+visible() { in_channel "$1" "$2" || recent_name "$1" || [[ "$VIS_TASKS" == *" $1 "* ]]; }
+# in_channel NAME CHANNEL — NAME thuộc channel (default = tên trơn, không @).
+in_channel() { [ -z "$2" ] || [ "$2" = all ] || [ "$(chan_of "$1")" = "$2" ]; }
 ensure_group() { rc XGROUP CREATE "bus:inbox:$1" g 0 MKSTREAM >/dev/null 2>&1 || true; }
 
 cmd_send() {
-  local type=INFO task="" opt; OPTIND=1
+  local type=INFO task="" opt reqlive=0 exact=0 nobody=0 asother=""; local -a args=()
+  while [ $# -gt 0 ]; do case "$1" in
+    --require-live) reqlive=1 ;; --exact) exact=1 ;; --no-body) nobody=1 ;;
+    --as-other) asother=${2:?--as-other cần lý do}; shift ;;
+    *) args+=("$1") ;; esac; shift; done
+  set -- "${args[@]}"; OPTIND=1
   while getopts "t:k:" opt; do
     case $opt in t) type=$OPTARG ;; k) task=$OPTARG ;; *) return 1 ;; esac
   done
   shift $((OPTIND-1))
+  [ $# -le 4 ] || { echo "TỪ CHỐI: send nhận tối đa 4 tham số (TO FROM SUBJECT [REPLY_ID]), thấy $#. Mỗi lệnh một người nhận; gửi nhiều người thì chạy nhiều lệnh." >&2; return 1; }
   local to=${1:?thiếu TO} from=${2:?thiếu FROM} subj=${3:?thiếu SUBJECT} rep=${4:-}
+  case "$to" in *,*|*" "*) echo "TỪ CHỐI: TO '$to' có dấu phẩy/khoảng trắng — một người nhận mỗi lệnh send" >&2; return 1 ;; esac
+  # FROM phải khớp hồ sơ riêng của phiên (chống mạo danh/đặt nhầm thứ tự tham số).
+  local me; me=$(cur_profile_name)
+  [ "${EXT_INTERNAL_FROM:-0}" = 1 ] && { log_event "${me:-?}" internal-from-env-ignored "$from" "to=$to"; EXT_INTERNAL_FROM=0; }
+  if [ "${CSB_INTERNAL_FROM:-0}" = 1 ]; then :   # lời gọi nội bộ của watcher/handshake/task assign: FROM do hệ thống chọn
+  elif [ -n "$me" ] && [ "$from" != "$me" ] && same_session_name "$from"; then :   # phiên này giữ watcher cho tên thứ hai (nhiều kênh)
+  elif [ -n "$me" ] && [ "$from" != "$me" ]; then
+    if [ -n "$asother" ]; then
+      echo "CẢNH BÁO: gửi với FROM='$from' khác hồ sơ phiên '$me' (--as-other: $asother) — ghi log" >&2
+      log_event "$me" from-override "$from" "to=$to reason=$asother"
+      CSB_INTERNAL_FROM=1 CSB_SEND_QUIET=1 cmd_send -t INFO --exact "$from" "$from" "[INFO] tin đã được ký tên '$from' bởi phiên '$me' (--as-other: $asother)" </dev/null >/dev/null 2>&1 || true
+    else
+      echo "TỪ CHỐI: FROM='$from' không khớp hồ sơ phiên này ('$me'). Kiểm thứ tự tham số: send [-t T] TO FROM SUBJECT. Cố ý ký tên khác: thêm --as-other \"lý do\"." >&2; return 1
+    fi
+  elif [ -z "$me" ] && same_session_name "$from"; then :
+  elif [ -z "$me" ] && { [ "${CSB_STRICT_FROM:-}" = 1 ] || { [ -z "${CSB_STRICT_FROM:-}" ] && in_claude_session; }; }; then
+    # Mặc định STRICT khi chạy trong phiên Claude (đặt CSB_STRICT_FROM=0 để tắt); script ngoài phiên Claude không bị chặn.
+    if [ -n "$asother" ]; then log_event "${CSB_NAME:-?}" from-override "$from" "no-profile to=$to reason=$asother"
+    else echo "TỪ CHỐI: phiên Claude này chưa có hồ sơ riêng nên không xác minh được FROM='$from'. Chạy: claude-session-bus profile save <NAME> <ROLE> (hoặc --as-other \"lý do\")." >&2; return 1; fi
+  fi
+  if [ $exact = 0 ]; then
+    local rto; rto=$(resolve_to "$to" "$from") || return 1
+    [ "$rto" != "$to" ] && echo "→ '$to' = $rto" >&2; to=$rto
+  fi
+  case "$rep" in *$'\n'*) echo "TỪ CHỐI: REPLY_ID có xuống dòng — thân tin phải đưa qua stdin (< file hoặc heredoc), không phải tham số thứ 5" >&2; return 1 ;; esac
+  [ ${#rep} -le 80 ] || { echo "TỪ CHỐI: REPLY_ID dài ${#rep} ký tự (>80) — có vẻ là thân tin đặt nhầm; dùng stdin" >&2; return 1; }
   valid_name "$to" && valid_name "$from" || { echo "NAME chỉ gồm a-z 0-9 _ - (tối đa 32)" >&2; return 1; }
+  if [ "${CSB_SEND_QUIET:-0}" != 1 ]; then
+    local wo wv; wo=$(rc GET "bus:watch:$to" </dev/null); wv=offline; [ -n "$wo" ] && wv=$(watcher_verdict "$to" "$wo")
+    if [ "$wv" != live ] && [ "$wv" != remote ]; then
+      local near; near=$(near_names "$to" | while read -r x; do o=$(rc GET "bus:watch:$x" </dev/null); [ -n "$o" ] && [ "$(watcher_verdict "$x" "$o")" = live ] && printf '%s ' "$x"; done)
+      [ $reqlive = 1 ] && { echo "TỪ CHỐI (--require-live): '$to' không live ($wv).${near:+ Có thể bạn muốn: $near}" >&2; return 7; }
+      echo "CẢNH BÁO: '$to' không live ($wv) — tin nằm hàng đợi tới khi họ canh.${near:+ Tên gần giống ĐANG live: $near(gửi nhầm?)}" >&2
+    fi
+  fi
   [[ "$type" =~ ^[A-Z-]+$ ]] || { echo "TYPE phải viết hoa: $TYPES" >&2; return 1; }
   case "$TYPES" in *" $type "*) ;; *) echo "cảnh báo: TYPE '$type' ngoài danh sách chuẩn:$TYPES" >&2 ;; esac
-  local body=""; [ -t 0 ] || body=$(b64)
+  local body=""
+  if [ $nobody = 0 ] && [ ! -t 0 ]; then
+    # stdin có thể là pipe thừa kế không bao giờ đóng ⇒ chờ byte đầu tiên tối đa CSB_STDIN_WAIT giây rồi gửi không thân (không treo).
+    # File thường hoặc /dev/null: đọc thẳng (có EOF ngay). Pipe/socket: chờ byte đầu tối đa CSB_STDIN_WAIT (mặc định 30s) —
+    # đủ cho nhà sản xuất chậm (make test | send); hết giờ mà chưa có gì: loại tin cần thân thì LỖI, loại khác gửi không thân + cảnh báo.
+    if [ -f /dev/stdin ] || [ -c /dev/stdin ]; then body=$(cat | b64)
+    else
+      local first="" rcode=0 wait_s=${CSB_STDIN_WAIT:-30}
+      IFS= read -r -d '' -t "$wait_s" -N 1 first || rcode=$?
+      if [ -n "$first" ] || [ "$rcode" -eq 1 ]; then
+        body=$({ printf %s "$first"; cat; } | b64)
+      elif [ "$rcode" -gt 128 ]; then
+        case "$type" in TASK|REVIEW|REVIEW-REQ|BLOCKED|QUESTION|ANSWER)
+          echo "TỪ CHỐI: stdin là pipe nhưng không có dữ liệu sau ${wait_s}s; loại $type cần thân tin. Gửi không thân: thêm --no-body (hoặc </dev/null); nhà sản xuất chậm: tăng CSB_STDIN_WAIT." >&2; return 1 ;; esac
+        echo "CẢNH BÁO: stdin không có dữ liệu sau ${wait_s}s — gửi KHÔNG có thân tin (dùng --no-body hoặc </dev/null để tắt cảnh báo)" >&2
+      fi
+    fi
+  fi
+  if [ "$type" = REVIEW-REQ ]; then   # luật: REVIEW-REQ phải kèm SHA (+ ảnh/bằng chứng gate); chỉ cảnh báo, không chặn
+    local plain; plain="$subj $(printf %s "$body" | unb64)"
+    grep -qE '[0-9a-f]{7,40}' <<<"$plain" || echo "cảnh báo (luật báo cáo): REVIEW-REQ chưa thấy commit SHA (7–40 ký tự hex) trong tóm tắt/thân tin" >&2
+  fi
   # Tạo group tại 0 TRƯỚC khi gửi: tin gửi khi người nhận offline vẫn nằm hàng đợi chưa đọc.
   ensure_group "$to"
   local id
-  id=$(rc XADD "bus:inbox:$to" MAXLEN '~' 5000 '*' from "$from" to "$to" type "$type" task "$task" \
-        subj "$(printf %s "$subj" | b64)" body "$body" ts "$(date -Is)" reply_to "$rep") || return 1
+  # Thân tin đưa qua stdin (redis-cli -x lấy stdin làm đối số CUỐI) để tin lớn không vượt ARG_MAX/MAX_ARG_STRLEN (~128KB/đối số).
+  id=$(printf %s "$body" | rc -x XADD "bus:inbox:$to" MAXLEN '~' 5000 '*' from "$from" to "$to" type "$type" task "$task" \
+        subj "$(printf %s "$subj" | b64)" ts "$(date -Is)" reply_to "$rep" body) || { echo "LỖI: không ghi được tin vào hòm thư $to" >&2; return 1; }
+  [ -n "$id" ] || { echo "LỖI: Redis không trả ID tin (tin có thể chưa được lưu)" >&2; return 1; }
+  mark_report "$from" "$type" "$task"
+  mark_active "$from"
   echo "sent $id -> $to [$type]"
 }
 
+# Ghi mốc báo cáo của người gửi (để `overdue` và nhắc trong `watch` biết ai đã im lặng bao lâu).
+mark_report() { # mark_report FROM TYPE TASK
+  local from=$1 type=$2 task=$3 as ak
+  case "$REPORT_TYPES" in *" $type "*) ;; *) return 0 ;; esac
+  rc HSET "bus:status:$from" report_at "$(now)" >/dev/null 2>&1 || true
+  if [ "$type" = ACK ] && [ -n "$task" ] && [ "$(rc EXISTS "bus:task:$task")" = "1" ]; then
+    as=$(rc HGET "bus:task:$task" assignee); ak=$(rc HGET "bus:task:$task" ack_at)
+    [ "$as" = "$from" ] && [ -z "$ak" ] && rc HSET "bus:task:$task" ack_at "$(now)" >/dev/null 2>&1 || true
+  fi
+}
+
+# Tự nhắc cho người canh: gọi mỗi vòng watch (≥30s một lần). In dòng 'NHẮC ...' ⇒ Monitor chuyển cho Claude.
+nag_check() { # nag_check NAME   (dùng mảng NAGT khai báo trong cmd_watch)
+  [ "${CSB_NO_NAG:-0}" = 1 ] && return 0   # probe kiểm tra (doctor) không cần nhắc; bỏ qua để không trễ vòng đọc đầu tiên
+  local me=$1 t; t=$(now)
+  [ $((t-${NAGT[_last]:-0})) -ge 30 ] || return 0
+  NAGT[_last]=$t
+  local id k; local -a a flat
+  # Một lần gọi EVAL đọc mọi việc (ZRANGE + HMGET trong Lua). Trước đây mỗi việc một lần docker exec (~310 lần, ~11 s mỗi lần watch khởi động).
+  # Trả mảng phẳng 5 phần tử/việc: id, assignee, status, assigned_at, ack_at (nil ⇒ chuỗi rỗng, cùng định dạng dòng như trước).
+  local nagscript='local out={} for _,id in ipairs(redis.call("ZRANGE","bus:tasks",0,-1)) do local v=redis.call("HMGET","bus:task:"..id,"assignee","status","assigned_at","ack_at") out[#out+1]=id for j=1,4 do out[#out+1]=v[j] or "" end end return out'
+  mapfile -t flat < <(rc EVAL "$nagscript" 0 </dev/null)   # mảng + </dev/null: rc dùng docker exec -i sẽ nuốt stdin
+  for ((k=0; k+4 < ${#flat[@]}; k+=5)); do
+    id=${flat[k]}; a=("${flat[@]:k+1:4}")
+    [ -n "$id" ] || continue
+    [ "${a[0]:-}" = "$me" ] || continue
+    case "${a[1]:-}" in done|"") continue ;; esac
+    if [ -z "${a[3]:-}" ] && [[ "${a[2]:-}" =~ ^[0-9]+$ ]] && [ $((t-${a[2]})) -ge "$ACK_SEC" ] \
+       && [ $((t-${NAGT[a$id]:-0})) -ge "$ACK_SEC" ]; then
+      NAGT[a$id]=$t
+      echo "NHẮC [luật báo cáo] TASK $id giao $(human_age $((t-${a[2]}))) trước, CHƯA ACK (luật ≤$((ACK_SEC/60))p). Gửi ngay: claude-session-bus send -t ACK -k $id <MANAGER> $me \"[ACK] $id\" <<< \"nhận/không nhận + ước lượng\""
+    fi
+  done
+  local -a b; mapfile -t b < <(rc HMGET "bus:status:$me" state report_at updated task </dev/null)
+  if [ "${b[0]:-}" = busy ]; then
+    local last=${b[1]:-${b[2]:-0}}
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    if [ $((t-last)) -ge "$STATUS_SEC" ] && [ $((t-${NAGT[s]:-0})) -ge "$STATUS_SEC" ]; then
+      NAGT[s]=$t
+      echo "NHẮC [luật báo cáo] đang busy${b[3]:+ task ${b[3]}} mà $(human_age $((t-last))) chưa báo (luật STATUS ≤$((STATUS_SEC/60))p). Gửi: claude-session-bus send -t STATUS -k ${b[3]:-<ID>} <MANAGER> $me \"[STATUS] ...\"  (xong → REVIEW-REQ kèm SHA; kẹt → BLOCKED)"
+    fi
+  fi
+  # Sếp hỏi chưa có trả lời (BOSS-ANSWERS): chỉ manager nhận nhắc; ledger.py in dòng NHẮC cho câu open quá 15 phút.
+  local role; role=$(rc HGET bus:members "$me" </dev/null 2>/dev/null)
+  if [ "$role" = manager ]; then
+    local lp; lp="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py"
+    [ -f "$lp" ] && timeout 10 python3 -I "$lp" ask overdue 2>/dev/null | head -5
+  fi
+}
+
+# safe_line TEXT — làm sạch trường KHÔNG tin cậy trước khi in trên MỘT dòng: bỏ ký tự điều khiển (kể cả ESC), xuống dòng/CR → " ⏎ ",
+# tab → khoảng trắng. Tin có xuống dòng trong from/task/reply_to/subj không thể tạo dòng "MSG … from=chu-chu" giả ở cột 0.
+# strip_unicode_ctl — bỏ (thay bằng khoảng trắng) ký tự Unicode gây xuống dòng/đảo chiều: C1 U+0080–009F (gồm NEL), U+200E/200F, U+2028/2029, U+202A–202E, U+2066–2069.
+strip_unicode_ctl() { LC_ALL=C sed -E 's/\xc2[\x80-\x9f]|\xe2\x80[\x8e\x8f\xa8-\xae]|\xe2\x81[\xa6-\xa9]/ /g'; }
+safe_line() {
+  local v; v=$(printf %s "$1" | tr -d '\000-\010\013\014\016-\037\177' | strip_unicode_ctl; printf x); v=${v%x}
+  v=${v//$'\n'/ ⏎ }; v=${v//$'\r'/ ⏎ }; v=${v//$'\t'/ }
+  printf %s "$v"
+}
 print_msg() { # in: $1=id ; mảng toàn cục F
-  echo "MSG $1 [${F[type]:-INFO}] task=${F[task]:-} from=${F[from]:-?} reply_to=${F[reply_to]:-} | $(printf %s "${F[subj]:-}" | unb64)"
-  if [ -n "${F[body]:-}" ]; then printf %s "${F[body]}" | unb64 | sed 's/^/  > /'; echo; fi
+  echo "MSG $(safe_line "$1") [$(safe_line "${F[type]:-INFO}")] task=$(safe_line "${F[task]:-}") from=$(safe_line "${F[from]:-?}") reply_to=$(safe_line "${F[reply_to]:-}") | $(safe_line "$(printf %s "${F[subj]:-}" | unb64)")"
+  if [ -n "${F[body]:-}" ]; then
+    local plain; plain=$(printf %s "${F[body]}" | unb64)
+    # thân tin: giữ xuống dòng/tab, bỏ ký tự điều khiển khác (ESC, CR...) để không điều khiển được terminal; mỗi dòng có tiền tố cố định
+    printf %s "$plain" | tr -d '\000-\010\013-\037\177' | strip_unicode_ctl | sed 's/^/  > /'; echo
+    echo "  [hết tin ${1}: ${#plain} ký tự — thiếu dòng này nghĩa là bị cắt, xem đủ: claude-session-bus show ${1}]"
+  fi
+}
+
+# ───────────── Khóa canh (bus:watch:NAME) + chống zombie ─────────────
+# Khóa do TIẾN TRÌNH watch giữ (không phải phiên Claude): watcher tự EXPIRE 90s mỗi vòng, nên nếu phiên chết
+# mà tiến trình watch mồ côi vẫn sống thì khóa không bao giờ hết và tin bị đọc/ACK vào stdout đã mất.
+# Nhả khóa chỉ khi vẫn là của mình (tránh xóa nhầm khóa người đã reclaim).
+release_lock() { rc EVAL "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0" 1 "$1" "$2" >/dev/null 2>&1; }
+proc_comm() { ps -o comm= -p "$1" 2>/dev/null | tr -d ' '; }
+proc_ppid() { ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '; }
+# Cha là init/subreaper (systemd...) = đã bị reparent (hoặc cố ý chạy tách rời).
+reparented() { local pp; pp=$(proc_ppid "$1"); [ -n "$pp" ] || return 1; [ "$pp" = 1 ] && return 0; case "$(proc_comm "$pp")" in systemd|init|launchd) return 0 ;; esac; return 1; }
+stdout_deleted() { case "$(readlink "/proc/$1/fd/1" 2>/dev/null)" in *"(deleted)") return 0 ;; esac; return 1; }
+# Phán quyết về một holder: dead | orphan | detached | live | remote  (chỉ kiểm được cùng máy)
+watcher_verdict() { # watcher_verdict NAME OWNER(host:pid)
+  local name=$1 owner=$2 host pid cmd
+  host=${owner%%:*}; pid=${owner##*:}
+  [ "$host" = "$(hostname -s)" ] || { echo remote; return; }
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || { echo dead; return; }
+  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+  case "$cmd" in *" watch $name"*|*" watch $name") ;; *) echo dead; return ;; esac   # pid đã bị tái sử dụng
+  if stdout_deleted "$pid"; then echo orphan; return; fi
+  if reparented "$pid"; then echo detached; return; fi
+  echo live
+}
+# Watcher tự phát hiện mình mồ côi: bị reparent sau khi khởi động (cha Monitor/shell chết) hoặc stdout là file đã xóa.
+# CSB_WATCH_KEEP=1 tắt kiểm tra (chạy daemon cố ý).
+watch_orphaned() { # watch_orphaned PPID0
+  [ "${CSB_WATCH_KEEP:-0}" = 1 ] && return 1
+  local cur
+  if [ -n "$1" ] && [ "$1" != 1 ] && ! case "$(proc_comm "$1")" in systemd|init|launchd) true ;; *) false ;; esac; then
+    cur=$(proc_ppid $$); [ -n "$cur" ] && [ "$cur" != "$1" ] && return 0
+  fi
+  stdout_deleted $$ && return 0
+  return 1
 }
 
 cmd_watch() {
-  local me=${1:?thiếu NAME} s lock owner id i
+  local me=${1:?thiếu NAME} s lock owner id i hist=0 tmo=0 t0 p0 blk=${CSB_WATCH_BLOCK_MS:-30000}
+  shift
+  while [ $# -gt 0 ]; do   # tham số lạ bị bỏ qua (tương thích các wrapper cũ)
+    case "$1" in --history) hist=${2:-0}; shift ;; --timeout) tmo=${2:-0}; shift ;; esac; shift
+  done
+  [[ "$hist" =~ ^[0-9]+$ ]] || hist=0; [[ "$tmo" =~ ^[0-9]+$ ]] || tmo=0
   valid_name "$me" || { echo "NAME không hợp lệ" >&2; return 1; }
-  s="bus:inbox:$me"; lock="bus:watch:$me"; owner="$(hostname -s):$$"
+  s="bus:inbox:$me"; lock="bus:watch:$me"; owner="$(hostname -s):$$"; t0=$(now); p0=$(proc_ppid $$)
   ensure_group "$me"
   if [ "$(rc SET "$lock" "$owner" NX EX 90)" != "OK" ]; then
-    [ "$(rc GET "$lock")" = "$owner" ] || { echo "ĐÃ CÓ phiên khác canh '$me': $(rc GET "$lock")" >&2; return 3; }
+    [ "$(rc GET "$lock")" = "$owner" ] || { echo "ĐÃ CÓ phiên khác canh '$me': $(rc GET "$lock")  — nếu phiên đó đã chết: claude-session-bus reclaim $me" >&2; return 3; }
   fi
-  trap 'rc DEL "$lock" >/dev/null 2>&1' EXIT
+  # trap EXIT chạy SAU khi hàm đã return (biến local mất) ⇒ dùng biến toàn cục (lỗi v2.5: `$lock` unbound, khóa không được trả).
+  W_LOCK=$lock; W_OWNER=$owner
+  trap 'release_lock "$W_LOCK" "$W_OWNER"' EXIT
+  export CSB_SEND_QUIET=1   # tin nội bộ của watcher (HELLO/WELCOME/ALERT/ROOM) không in cảnh báo send vào luồng Monitor
+  W_SPID=$(session_pid $$); W_REPO=$(git_top "$PWD")
+  rc HSET "bus:wmeta:$me" owner "$owner" started "$t0" wpid "$$" spid "$W_SPID" host "$(hostname -s)" repo "$W_REPO" client "$CSB_VERSION" >/dev/null
+  rc EXPIRE "bus:wmeta:$me" 90 >/dev/null
+  if [ "${CSB_NO_JOIN:-0}" != 1 ]; then
+    manager_guard_watch "$me"
+    join_begin "$me"
+  fi
   rc XAUTOCLAIM "$s" g "$me" 0 COUNT 1000 >/dev/null 2>&1 || true   # nhận lại tin treo của consumer cũ
+  [ "$hist" -gt 0 ] && cmd_history "$me" "$hist" </dev/null | sed '1i == --history: tin đã nhận trước đây (không giao lại) ==' 
   local mode=0   # 0 = xả hàng treo của chính mình trước, '>' = tin mới
-  declare -A F
+  declare -A F NAGT
   while true; do
+    nag_check "$me"
     [ "$(rc GET "$lock")" = "$owner" ] || { echo "mất khóa canh '$me'" >&2; return 3; }
-    rc EXPIRE "$lock" 90 >/dev/null
+    if watch_orphaned "$p0"; then echo "watcher '$me' (pid $$) mồ côi (cha đổi/stdout đã xóa) — thoát và trả khóa" >&2; return 4; fi
+    if [ "$tmo" -gt 0 ] && [ $(( $(now) - t0 )) -ge "$tmo" ]; then return 0; fi
+    rc EXPIRE "$lock" 90 >/dev/null; rc EXPIRE "bus:wmeta:$me" 90 >/dev/null
+    rc SET "bus:wbeat:$me" "$(now)" >/dev/null   # lần cuối thấy watcher sống; không hết hạn ⇒ biết watcher chết từ lúc nào
+    [ "${CSB_NO_JOIN:-0}" = 1 ] || join_tick "$me"
     if [ "$mode" = 0 ]; then
       mapfile -t L < <(rc XREADGROUP GROUP g "$me" COUNT 1 STREAMS "$s" 0 2>/dev/null)
     else
-      mapfile -t L < <(rc XREADGROUP GROUP g "$me" COUNT 1 BLOCK 30000 STREAMS "$s" '>' 2>/dev/null)
+      mapfile -t L < <(rc XREADGROUP GROUP g "$me" COUNT 1 BLOCK "$blk" STREAMS "$s" '>' 2>/dev/null)
     fi
     if [ ${#L[@]} -lt 2 ] || [ -z "${L[1]:-}" ]; then [ "$mode" = 0 ] && mode='>'; continue; fi
-    id=${L[1]}; F=(); i=2
-    while [ $i -lt ${#L[@]} ]; do F[${L[$i]}]=${L[$((i+1))]:-}; i=$((i+2)); done
+    # Đã đọc tin nhưng khóa bị người khác lấy/hết hạn, hoặc mình mồ côi: KHÔNG in, KHÔNG ACK (tin ở lại hàng treo cho watcher mới).
+    if [ "$(rc GET "$lock")" != "$owner" ] || watch_orphaned "$p0"; then
+      echo "mất khóa/mồ côi giữa chừng: không nhận tin ${L[1]}, để lại cho watcher mới" >&2; return 3
+    fi
+    id=${L[1]}
+    [[ "$id" =~ ^[0-9]+-[0-9]+$ ]] || { rc XACK "$s" g "$id" >/dev/null 2>&1; continue; }
+    # chỉ lấy ID từ lần đọc thô; nội dung lấy lại qua rc_safe (giá trị đã thoát ký tự điều khiển)
+    mapfile -t L2 < <(rc_safe XRANGE "$s" "$id" "$id" </dev/null)
+    L=("$s" "${L2[@]}"); F=(); i=2
+    while [ $i -lt ${#L[@]} ]; do   # chỉ nhận tên trường hợp lệ; dòng lạ (giá trị nhiều dòng) bỏ qua thay vì làm chết watcher
+      case "$KNOWN_FIELDS" in *" ${L[$i]} "*) F[${L[$i]}]=${L[$((i+1))]:-}; i=$((i+2)) ;; *) i=$((i+1)) ;; esac
+    done
+    if [ "${F[type]:-}" = ROOM ]; then
+      if room_match "$me" "$(printf %s "${F[subj]:-}" | unb64)"; then
+        print_msg "$id"; room_autoreply "$me" "${F[from]:-}" "${F[reply_to]:-}" </dev/null
+        echo "  (tự động) đã trả lời phòng cho $(safe_line "${F[from]:-?}"): tên + vai + trạng thái. Cần nói thêm: send -t ANSWER -k room $(safe_line "${F[from]:-}") $me \"...\""
+      fi
+      rc XACK "$s" g "$id" >/dev/null; continue
+    fi
     [ ${#F[@]} -gt 0 ] && print_msg "$id"
     rc XACK "$s" g "$id" >/dev/null
+    mark_active "$me"
+    case "${F[type]:-}" in
+      HELLO) [ "${CSB_NO_JOIN:-0}" = 1 ] || join_auto_welcome "$me" "${F[from]:-}" </dev/null ;;
+      WELCOME) echo "BẮT TAY: đọc gói nhập môn trên rồi xác nhận (bắt buộc, chưa xác nhận thì chưa được giao việc): claude-session-bus joined $me $(rc HGET "bus:join:$me" welcome_id </dev/null) \"đã đọc: <1 câu>\"" ;;
+    esac
   done
+}
+
+# reclaim NAME [--force] — lấy lại tên bị khóa canh (watcher zombie). An toàn: chỉ tự lấy khi holder chết/mồ côi.
+cmd_reclaim() {
+  local name=${1:?thiếu NAME} force=0 owner verdict pid ttl i
+  [ "${2:-}" = --force ] && force=1
+  valid_name "$name" || { echo "NAME không hợp lệ" >&2; return 1; }
+  owner=$(rc GET "bus:watch:$name")
+  [ -n "$owner" ] || { echo "'$name' không có ai giữ khóa canh — dùng được ngay"; return 0; }
+  ttl=$(rc TTL "bus:watch:$name"); pid=${owner##*:}; verdict=$(watcher_verdict "$name" "$owner")
+  echo "holder=$owner ttl=${ttl}s verdict=$verdict"
+  case "$verdict" in
+    dead)
+      release_lock "bus:watch:$name" "$owner"; log_event "$(actor)" reclaim "$name" "holder=$owner verdict=dead"
+      echo "đã xóa khóa của watcher đã chết (pid không còn). '$name' dùng được ngay." ;;
+    orphan)
+      kill -TERM "$pid" 2>/dev/null
+      for i in 1 2 3 4 5 6; do [ -z "$(rc GET "bus:watch:$name")" ] && break; sleep 0.5; done
+      if [ -n "$(rc GET "bus:watch:$name")" ]; then kill -KILL "$pid" 2>/dev/null; release_lock "bus:watch:$name" "$owner"; fi
+      log_event "$(actor)" reclaim "$name" "holder=$owner verdict=orphan killed"
+      echo "đã dừng watcher mồ côi pid $pid và trả khóa. Tin nó đã nuốt KHÔNG giao lại: đọc 'history $name 25'." ;;
+    live|detached|remote)
+      if [ "$force" != 1 ]; then
+        echo "TỪ CHỐI: holder có thể còn SỐNG ($verdict). Không cướp. Nếu chắc chắn phiên đó đã chết/không dùng nữa: claude-session-bus reclaim $name --force" >&2
+        [ "$verdict" = remote ] && echo "(holder ở máy khác: không kiểm được tiến trình; xác minh trên máy đó trước)" >&2
+        return 4
+      fi
+      release_lock "bus:watch:$name" "$owner"; log_event "$(actor)" reclaim-force "$name" "holder=$owner verdict=$verdict"
+      echo "ĐÃ CƯỚP khóa bằng --force (verdict=$verdict). Watcher cũ sẽ tự thoát ở vòng kế (≤30s) và không nhận thêm tin. Hãy báo chủ phiên cũ." ;;
+  esac
 }
 
 cmd_history() {
   local name=${1:?thiếu NAME} n=${2:-10} id="" k
   declare -A F; local -a L
-  mapfile -t L < <(rc XREVRANGE "bus:inbox:$name" + - COUNT "$n")
+  mapfile -t L < <(rc_safe XREVRANGE "bus:inbox:$name" + - COUNT "$n")
   local i=0
   while [ $i -lt ${#L[@]} ]; do
     id=${L[$i]}; i=$((i+1)); F=()
@@ -89,9 +424,31 @@ cmd_history() {
   done
 }
 
+# show MSG_ID [NAME] — in NGUYÊN VĂN một tin đã lưu (không cắt). Không có NAME: tìm trong mọi hòm thư.
+cmd_show() {
+  local id=${1:?usage: show MSG_ID [NAME]} name=${2:-} s k found=0; declare -A F; local -a L
+  [[ "$id" =~ ^[0-9]+-[0-9]+$ ]] || { echo "MSG_ID không hợp lệ (dạng 1794883969552-0)" >&2; return 1; }
+  local -a streams=()
+  if [ -n "$name" ]; then streams=("bus:inbox:$name"); else mapfile -t streams < <(rc --scan --pattern 'bus:inbox:*' </dev/null); fi
+  for s in "${streams[@]}"; do
+    mapfile -t L < <(rc_safe XRANGE "$s" "$id" "$id" </dev/null)
+    [ ${#L[@]} -ge 2 ] || continue
+    F=(); local i=1
+    while [ $i -lt ${#L[@]} ]; do k=${L[$i]}; case "$KNOWN_FIELDS" in *" $k "*) F[$k]=${L[$((i+1))]:-}; i=$((i+2)) ;; *) i=$((i+1)) ;; esac; done
+    echo "hòm thư: $(safe_line "${s#bus:inbox:}")  to=$(safe_line "${F[to]:-?}")  ts=$(safe_line "${F[ts]:-?}")"; print_msg "$id"; found=1
+  done
+  [ $found = 1 ] || { echo "không thấy tin $id${name:+ trong hòm $name} (có thể đã bị MAXLEN cắt khỏi hàng đợi)" >&2; return 1; }
+}
+
 cmd_who() {
-  local k
-  while read -r k; do [ -n "$k" ] && echo "${k#bus:watch:}  ($(rc GET "$k"), ttl $(rc TTL "$k")s)"; done < <(rc --scan --pattern 'bus:watch:*' | sort)
+  local -a K; local k n o t
+  mapfile -t K < <(rc --scan --pattern 'bus:watch:*' </dev/null | sort)
+  for k in "${K[@]}"; do
+    [ -n "$k" ] || continue
+    n=${k#bus:watch:}; o=$(rc GET "$k" </dev/null); t=$(rc TTL "$k" </dev/null)
+    sess_info "$n"
+    echo "$n  ($o, ttl ${t}s) role=$(rc HGET bus:members "$n" </dev/null | grep . || echo '?') watch=$SI_AGE session=$SI_SPID active=$SI_ACT join=$SI_JOIN  [$SI_VERD]"
+  done
 }
 
 cmd_pending() { # tin chưa đọc của NAME (offline mail)
@@ -99,14 +456,38 @@ cmd_pending() { # tin chưa đọc của NAME (offline mail)
   rc XINFO GROUPS "bus:inbox:$name" | paste -sd' ' | grep -oE 'lag [0-9]+|pending [0-9]+' | paste -sd' '
 }
 
+# rc_anon — như rc nhưng KHÔNG gửi mật khẩu/user (dùng để kiểm bus có bị mở không mật khẩu).
+rc_anon() {
+  if [ -n "${BUS_CONTAINER:-}" ] && [ -z "${BUS_REMOTE:-}" ]; then
+    docker exec -i "$BUS_CONTAINER" redis-cli --no-auth-warning "$@"
+  else
+    redis-cli -h "${BUS_HOST:-127.0.0.1}" -p "${BUS_PORT:-6390}" --no-auth-warning "$@"
+  fi
+}
 cmd_doctor() {
   local ok=1 t="doctor-$$-$RANDOM"
+  # Bus trả PONG khi KHÔNG gửi mật khẩu = user default đang nopass (vd khởi động với --aclfile rỗng/thiếu dòng default): ai cũng ghi được bus.
+  if [ "$(rc_anon PING 2>/dev/null)" = "PONG" ]; then
+    echo "CẢNH BÁO NGHIÊM TRỌNG: bus trả PONG KHÔNG cần mật khẩu (user default nopass) → ACL SETUSER default off (hoặc đặt mật khẩu) rồi ACL SAVE; kiểm bằng ACL LIST"; ok=0
+  fi
+  # Mọi user thường gặp: đăng nhập bằng mật khẩu NGẪU NHIÊN; thành công = user đó nopass (không cần ACL LIST — user team không có quyền đó).
+  local u rnd; rnd="doctor-probe-$RANDOM$RANDOM$RANDOM"
+  for u in default admin team boss-writer web-ro ${BUS_USER:-}; do
+    [ "$(rc_anon --user "$u" -a "$rnd" PING 2>/dev/null | head -1)" = "PONG" ] \
+      && { echo "CẢNH BÁO NGHIÊM TRỌNG: user ACL '$u' đăng nhập được bằng mật khẩu bất kỳ (nopass) → ACL SETUSER $u resetpass >… hoặc off, rồi ACL SAVE"; ok=0; }
+  done
   [ "$(rc PING 2>&1)" = "PONG" ] && echo "OK  kết nối Redis" || { echo "LỖI không kết nối được Redis"; return 1; }
-  cmd_send -t INFO "$t" "$t" "doctor ping" <<< "hello ✓" >/dev/null
-  mapfile -t o < <(timeout 8 "$0" watch "$t" 2>&1 | head -3)
+  CSB_INTERNAL_FROM=1 CSB_SEND_QUIET=1 cmd_send -t INFO "$t" "$t" "doctor ping" <<< "hello ✓" >/dev/null
+  mapfile -t o < <(CSB_NO_JOIN=1 CSB_NO_NAG=1 timeout "${CSB_DOCTOR_WAIT:-8}" "$0" watch "$t" 2>&1 | head -3)   # NO_NAG: không quét việc trước khi đọc tin probe
   [ "${o[0]:-}" ] && grep -q "doctor ping" <<<"${o[0]}" && echo "OK  gửi/nhận khi chưa canh (hàng đợi offline)" || { echo "LỖI offline delivery: ${o[*]:-}"; ok=0; }
-  rc DEL "bus:inbox:$t" "bus:watch:$t" >/dev/null
+  rc DEL "bus:inbox:$t" "bus:watch:$t" "bus:wmeta:$t" "bus:status:$t" "bus:wbeat:$t" >/dev/null   # wbeat: watch ghi nhịp không TTL; không dọn ở đây thì mỗi lần doctor rò một key
+  local w n o v z=0   # cảnh báo watcher zombie (mồ côi/chết) đang giữ khóa
+  while read -r w; do [ -n "$w" ] && { n=${w%% *}; o=${w#*(}; o=${o%%,*}; v=${w##*[}; v=${v%]}
+    case "$v" in orphan|dead) echo "CẢNH BÁO zombie: '$n' bị giữ bởi $o ($v) → claude-session-bus reclaim $n"; z=1 ;; esac; }
+  done < <(cmd_who </dev/null)
+  [ $z = 0 ] && echo "OK  không có watcher zombie"
   [ $ok = 1 ] && echo "OK  doctor v$CSB_VERSION" || return 1
+  echo "NHẮC: chưa biết bạn là ai trên bus. KHÔNG dùng tên persona/memory/tài liệu repo (vd 'tôi là X'). BƯỚC TIẾP: profile suggest rồi AskUserQuestion 3 câu channel→NAME→vai; chỉ dùng NAME người dùng chốt."
 }
 
 # ───────────── Nhóm A: trạng thái realtime + roster ─────────────
@@ -115,6 +496,9 @@ STATES=" idle busy blocked off "
 TASK_STATUSES=" open assigned review verify done "
 now() { date +%s; }
 actor() { echo "${CSB_NAME:-${USER:-unknown}}"; }
+# age_since TS — "5m"/"3h"…; TS không phải số nguyên (giá trị trong Redis do phiên khác ghi, có thể độc) ⇒ "-".
+# KHÔNG đưa giá trị lấy từ Redis vào $((...)) trực tiếp: bash đánh giá chuỗi dạng a[$(lệnh)] như mã.
+age_since() { [[ "${1:-}" =~ ^[0-9]+$ ]] || { printf -- -; return; }; human_age $(( $(now) - $1 )); }
 human_age() {
   local s=${1:-0}; [[ "$s" =~ ^[0-9]+$ ]] || { echo "-"; return; }
   if [ "$s" -lt 90 ]; then echo "${s}s"; elif [ "$s" -lt 5400 ]; then echo "$((s/60))m"
@@ -141,42 +525,55 @@ cmd_status_set() { # status set NAME STATE [-k TASK] [-m TITLE] [-w WAIT] [-n NO
   local since; since=$(now)
   if [ "${o[0]:-}" = "$st" ] && [ "${o[1]:-}" = "$task" ] && [ -n "${o[2]:-}" ]; then since=${o[2]}; fi
   rc HSET "bus:status:$name" state "$st" task "$task" title "$(printf %s "$title" | b64)" \
-     wait "$wait" note "$(printf %s "$note" | b64)" since "$since" updated "$(now)" >/dev/null
+     wait "$wait" note "$(printf %s "$note" | b64)" since "$since" updated "$(now)" report_at "$(now)" >/dev/null
   log_event "$name" status "$name" "state=$st task=$task wait=$wait title=$title"
   echo "status $name = $st${task:+ task=$task}${wait:+ wait=$wait}"
 }
 
-status_row() { # in: NAME -> TSV: NAME ROLE ONLINE STATE TASK SINCE WAIT TITLE  (đặt vào biến ROW)
+status_row() { # in: NAME -> TSV: NAME ROLE ONLINE STATE TASK SINCE WAIT LAST-ACTIVE JOIN TITLE  (đặt vào biến ROW)
   local n=$1 role on="no"; local -a o
-  role=$(rc HGET bus:members "$n"); [ -n "$role" ] || role="?"
+  role=$(safe_line "$(rc_safe HGET bus:members "$n")"); [ -n "$role" ] || role="?"
   is_online "$n" && on="yes"
-  mapfile -t o < <(rc HMGET "bus:status:$n" state task title wait since updated)
+  mapfile -t o < <(rc_safe HMGET "bus:status:$n" state task title wait since updated)
   local st=${o[0]:-} ; [ -n "$st" ] || st="unknown"
-  local since="-"; [ -n "${o[4]:-}" ] && since=$(human_age $(($(now)-${o[4]})))
-  local title; title=$(printf %s "${o[2]:-}" | unb64)
+  local since="-"; [ -n "${o[4]:-}" ] && since=$(age_since "${o[4]}")
+  local title; title=$(safe_line "$(printf %s "${o[2]:-}" | unb64)")
   # Trạng thái tự khai không đáng tin khi phiên không canh: đánh dấu.
   [ "$on" = no ] && [ "$st" != off ] && [ "$st" != unknown ] && st="$st?"
-  ROW="$n"$'\t'"$role"$'\t'"$on"$'\t'"$st"$'\t'"${o[1]:--}"$'\t'"$since"$'\t'"${o[3]:--}"$'\t'"$(trunc "${title:--}" 50)"
+  if [ "$on" = no ]; then local bt; bt=$(rc GET "bus:wbeat:$n" </dev/null); [[ "$bt" =~ ^[0-9]+$ ]] && title="[watcher tắt $(human_age $(($(now)-bt)))] ${title}"; fi
+  local act="-" aa; aa=$(rc HGET "bus:status:$n" active_at </dev/null); [[ "$aa" =~ ^[0-9]+$ ]] && act=$(human_age $(($(now)-aa)))
+  ROW="$n"$'\t'"$role"$'\t'"$on"$'\t'"$st"$'\t'"${o[1]:--}"$'\t'"$since"$'\t'"${o[3]:--}"$'\t'"$act"$'\t'"$(join_state "$n")"$'\t'"$(trunc "${title:--}" 50)"
 }
 
 cmd_status() {
   if [ "${1:-}" = set ]; then shift; cmd_status_set "$@"; return; fi
   local n=${1:?thiếu NAME}; valid_name "$n" || { echo "NAME không hợp lệ" >&2; return 1; }
   ROW=""; status_row "$n"
-  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tTITLE\n%s\n' "$ROW"; } | table
-  local note; note=$(rc HGET "bus:status:$n" note | unb64); [ -n "$note" ] && echo "note: $note"
+  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tLAST-ACTIVE\tJOIN\tTITLE\n%s\n' "$ROW"; } | table
+  local note; note=$(safe_line "$(rc_safe HGET "bus:status:$n" note | unb64)"); [ -n "$note" ] && echo "note: $note"
   echo "chưa đọc: $(cmd_pending "$n")"
   return 0
 }
 
 cmd_team() {
+  local ch="" chosen=0
+  case "${1:-}" in --channel) ch=${2:?--channel NAME|default|all}; chosen=1 ;; --all) ch=all; chosen=1 ;; esac
+  [ $chosen = 1 ] || ch=$(cur_channel)   # mặc định: kênh của phiên hiện tại (--all để xem mọi kênh)
   case "${1:-}" in
     add) shift; local n=${1:?thiếu NAME} r=${2:-worker}; valid_name "$n" || { echo "NAME không hợp lệ" >&2; return 1; }
          rc HSET bus:members "$n" "$r" >/dev/null; log_event "$(actor)" team-add "$n" "role=$r"; echo "team + $n ($r)"; return ;;
     rm)  shift; local n=${1:?thiếu NAME}; rc HDEL bus:members "$n" >/dev/null; log_event "$(actor)" team-rm "$n" ""; echo "team - $n"; return ;;
   esac
-  local -a names=(); local n
-  while read -r n; do [ -n "$n" ] && names+=("$n"); done < <({ rc HKEYS bus:members; rc --scan --pattern 'bus:watch:*' | sed 's/^bus:watch://'; } | sort -u)
+  local -a names=() cand=(); local n
+  mapfile -t cand < <({ rc HKEYS bus:members </dev/null; rc --scan --pattern 'bus:watch:*' </dev/null | sed 's/^bus:watch://'; } | sort -u)
+  local -a okc=(); for n in "${cand[@]}"; do valid_name "$n" && okc+=("$n"); done; cand=("${okc[@]}")
+  prepare_visibility "${cand[@]}"
+  for n in "${cand[@]}"; do
+    [ -n "$n" ] || continue
+    visible "$n" "$ch" || continue
+    names+=("$n")
+  done
+  [ -z "$ch" ] || [ "$ch" = all ] || echo "(kênh: $ch — thêm --all để xem mọi kênh)"
   [ ${#names[@]} -gt 0 ] || { echo "(đội trống: claude-session-bus team add NAME ROLE)"; return 0; }
   local idle="" busy="" blocked="" off="" unk="" st on rows=""
   for n in "${names[@]}"; do
@@ -185,12 +582,14 @@ cmd_team() {
     if [ "$on" = no ]; then off+=" $n"
     else case "${st%\?}" in idle|unknown) idle+=" $n" ;; busy) busy+=" $n" ;; blocked) blocked+=" $n" ;; *) unk+=" $n" ;; esac; fi
   done
-  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tTITLE\n'; printf '%s' "$rows"; } | table
+  { printf 'NAME\tROLE\tONLINE\tSTATE\tTASK\tSINCE\tWAIT\tLAST-ACTIVE\tJOIN\tTITLE\n'; printf '%s' "$rows"; } | table
   echo
   echo "RẢNH (online, idle/chưa khai):${idle:- -}"
   echo "ĐANG LÀM:${busy:- -}"
   echo "KẸT:${blocked:- -}"
   echo "OFFLINE (không canh bus):${off:- -}"
+  local dups; dups=$(printf '%s\n' "${names[@]}" | sed 's/@.*//' | sort | uniq -d | paste -sd' ')
+  [ -n "$dups" ] && echo "CẢNH BÁO tên trùng gốc (có thể là CÙNG MỘT người bị tách thực thể @channel):$dups"
   [ -n "$unk" ] && echo "KHÁC:$unk"
   return 0
 }
@@ -209,19 +608,31 @@ cmd_task() {
            rc HSET "bus:task:$id" desc "$(printf %s "$desc" | b64)" status open assignee "" created "$t" updated "$t" creator "$(actor)" >/dev/null
            rc ZADD bus:tasks "$t" "$id" >/dev/null
            log_event "$(actor)" task-new "$id" "$desc"; echo "task $id = open" ;;
-    assign) local id=${1:?thiếu ID} to=${2:?thiếu NAME} notify=1; [ "${3:-}" = "--no-notify" ] && notify=0
+    assign) local id=${1:?thiếu ID} to=${2:?thiếu NAME} notify=1 force=0 fa; shift 2
+           for fa in "$@"; do case "$fa" in --no-notify) notify=0 ;; --force) force=1 ;; esac; done
            task_exists "$id" || { echo "không có task $id" >&2; return 1; }
            valid_name "$to" || { echo "NAME không hợp lệ" >&2; return 1; }
+           local acc; acc=$(role_accepts "$to")
+           if [ -n "$acc" ] && [[ ",$acc," != *",TASK,"* ]] && [ $force = 0 ]; then
+             echo "vai của $to chỉ nhận loại tin: $acc (không gồm TASK). Dùng --force để vượt." >&2; return 1
+           fi
+           local js; js=$(rc HGET "bus:join:$to" state)
+           case "$js" in
+             ready) ;;
+             wait-welcome|wait-echo) [ $force = 1 ] || { echo "TỪ CHỐI: $to chưa bắt tay xong (JOIN=$(join_state "$to")) — chờ WELCOME/echo hoặc --force" >&2; return 1; } ;;
+             *) echo "cảnh báo: $to chưa bắt tay (client cũ <2.7 hoặc chưa watch lại) — vẫn giao; nhắc $to cập nhật client" >&2 ;;
+           esac
+           [ -n "$(rc HGET bus:members "$to")" ] || echo "cảnh báo: $to chưa có trong roster (vai '?')" >&2
            local cur; cur=$(rc HGET "bus:task:$id" status)
            [ "$cur" = "done" ] && { echo "task $id đã done" >&2; return 1; }
            [ "$cur" = open ] && cur=assigned
-           rc HSET "bus:task:$id" assignee "$to" status "$cur" updated "$(now)" >/dev/null
+           rc HSET "bus:task:$id" assignee "$to" status "$cur" updated "$(now)" assigned_at "$(now)" ack_at "" >/dev/null
            log_event "$(actor)" task-assign "$id" "to=$to"
            echo "task $id → $to ($cur)"
            if [ $notify = 1 ]; then
              local d; d=$(rc HGET "bus:task:$id" desc | unb64)
              printf 'id: %s\ntitle: %s\n(giao qua claude-session-bus; chi tiết theo phong bì TASK nếu manager gửi thêm)\n' "$id" "$d" \
-               | cmd_send -t TASK -k "$id" "$to" "$(actor)" "[TASK] $id — $(trunc "$d" 80)" >/dev/null && echo "đã gửi TASK cho $to"
+               | CSB_INTERNAL_FROM=1 cmd_send -t TASK -k "$id" "$to" "$(actor)" "[TASK] $id — $(trunc "$d" 80)" >/dev/null && echo "đã gửi TASK cho $to"
            fi ;;
     move)  local id=${1:?thiếu ID} st=${2:?thiếu STATUS}
            task_exists "$id" || { echo "không có task $id" >&2; return 1; }
@@ -232,28 +643,36 @@ cmd_task() {
            log_event "$(actor)" task-move "$id" "$old -> $st"; echo "task $id: $old → $st" ;;
     done)  cmd_task move "${1:?thiếu ID}" "done" ;;
     show)  local id=${1:?thiếu ID}; task_exists "$id" || { echo "không có task $id" >&2; return 1; }
-           local -a o; mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated creator)
-           echo "task:     $id"; echo "status:   ${o[0]}"; echo "assignee: ${o[1]:--}"
-           echo "desc:     $(printf %s "${o[2]}" | unb64)"
-           echo "created:  $(human_age $(($(now)-${o[3]}))) trước (bởi ${o[5]:-?})"; echo "updated:  $(human_age $(($(now)-${o[4]}))) trước" ;;
-    *) echo "usage: task new ID \"mô tả\" | assign ID NAME [--no-notify] | move ID STATUS | done ID | show ID  (STATUS:$TASK_STATUSES)" >&2; return 1 ;;
+           local -a o; mapfile -t o < <(rc_safe HMGET "bus:task:$id" status assignee desc created updated creator)
+           echo "task:     $(safe_line "$id")"; echo "status:   $(safe_line "${o[0]}")"; echo "assignee: $(safe_line "${o[1]:--}")"
+           echo "desc:     $(safe_line "$(printf %s "${o[2]}" | unb64)")"
+           echo "created:  $(age_since "${o[3]}") trước (bởi $(safe_line "${o[5]:-?}"))"; echo "updated:  $(age_since "${o[4]}") trước" ;;
+    *) echo "usage: task new ID \"mô tả\" | assign ID NAME [--no-notify] [--force] | move ID STATUS | done ID | show ID  (STATUS:$TASK_STATUSES)" >&2; return 1 ;;
   esac
 }
 
 cmd_board() {
-  local all=0; [ "${1:-}" = "--all" ] && all=1
+  local all=0 only="" stf=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --all) all=1 ;; --for) only=${2:?--for NAME}; shift ;; --status) stf=${2:?--status ST}; shift ;; *) echo "usage: board [--all] [--for NAME] [--status ST]" >&2; return 1 ;; esac; shift
+  done
+  [ -z "$stf" ] || all=1   # lọc theo status cụ thể thì xét cả done nếu được yêu cầu
   local -a ids o; mapfile -t ids < <(rc ZRANGE bus:tasks 0 -1)
   local id st rows="" shown=0 asg ost
   for id in "${ids[@]}"; do
-    [ -n "$id" ] || continue
-    mapfile -t o < <(rc HMGET "bus:task:$id" status assignee desc created updated)
-    st=${o[0]}; if [ "$st" = "done" ] && [ $all = 0 ]; then continue; fi
+    valid_task_id "$id" || continue
+    mapfile -t o < <(rc_safe HMGET "bus:task:$id" status assignee desc created updated)
+    st=${o[0]}
+    if [ "$st" = "done" ] && [ $all = 0 ]; then continue; fi
+    if [ -n "$only" ] && [ "${o[1]:-}" != "$only" ]; then continue; fi
+    if [ -n "$stf" ] && [ "$st" != "$stf" ]; then continue; fi
     asg="-"
     if [ -n "${o[1]:-}" ]; then
-      ost=$(rc HGET "bus:status:${o[1]}" state)
+      valid_name "${o[1]}" || o[1]="?"
+      ost=$(rc_safe HGET "bus:status:${o[1]}" state)
       if is_online "${o[1]}"; then asg="${o[1]}(on${ost:+,$ost})"; else asg="${o[1]}(OFF)"; fi
     fi
-    rows+="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$id" "$st" "$asg" "$(human_age $(($(now)-${o[3]})))" "$(human_age $(($(now)-${o[4]})))" "$(trunc "$(printf %s "${o[2]}" | unb64)" 60)")"$'\n'
+    rows+="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$(safe_line "$id")" "$(safe_line "$st")" "$(safe_line "$asg")" "$(age_since "${o[3]}")" "$(age_since "${o[4]}")" "$(trunc "$(safe_line "$(printf %s "${o[2]}" | unb64)")" 60)")"$'\n'
     shown=$((shown+1))
   done
   if [ $shown -eq 0 ]; then echo "(không có task đang mở)"; return 0; fi
@@ -262,7 +681,7 @@ cmd_board() {
 
 cmd_log() { # log [N] — nhật ký vĩnh viễn (mới nhất trước)
   local n=${1:-20} id k; local -a L; declare -A F
-  mapfile -t L < <(rc XREVRANGE bus:log + - COUNT "$n")
+  mapfile -t L < <(rc_safe XREVRANGE bus:log + - COUNT "$n")
   local i=0
   while [ $i -lt ${#L[@]} ]; do
     id=${L[$i]}; i=$((i+1)); F=()
@@ -270,35 +689,604 @@ cmd_log() { # log [N] — nhật ký vĩnh viễn (mới nhất trước)
       k=${L[$i]}
       case "$LOG_FIELDS" in *" $k "*) F[$k]=${L[$((i+1))]:-}; i=$((i+2)) ;; *) break ;; esac
     done
-    echo "${F[ts]:-} ${F[actor]:-?} ${F[event]:-?} ${F[target]:-} $(printf %s "${F[details]:-}" | unb64)"
+    echo "$(safe_line "${F[ts]:-}") $(safe_line "${F[actor]:-?}") $(safe_line "${F[event]:-?}") $(safe_line "${F[target]:-}") $(safe_line "$(printf %s "${F[details]:-}" | unb64)")"
   done
+}
+
+# ───────────── Hồ sơ phiên (1 lệnh vào vai) + channel đa repo + vai tùy chỉnh ─────────────
+ROLES_OK=" manager worker reviewer "
+git_top() { local d=${1:-$PWD} t; t=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) && { echo "$t"; return; }; (cd "$d" 2>/dev/null && pwd); }
+pf_get() { grep -m1 "^$2=" "$1" 2>/dev/null | cut -d= -f2-; }
+online_names() { rc --scan --pattern 'bus:watch:*' | sed 's/^bus:watch://' | sort; }
+roster_pairs() { local -a r; mapfile -t r < <(rc HGETALL bus:members); local i=0; while [ $i -lt ${#r[@]} ]; do [ -n "${r[$i]}" ] && printf '%s\t%s\n' "${r[$i]}" "${r[$((i+1))]:-}"; i=$((i+2)); done; }
+# channel = tên repo chuẩn hóa chữ thường (không gian tên: NAME@channel)
+sanitize_channel() { printf %s "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | sed 's/^[-.]*//; s/[-.]*$//' | cut -c1-30; }
+role_is_std() { case "$ROLES_OK" in *" $1 "*) return 0 ;; esac; return 1; }
+role_base() { local r b; r=$(rc HGET bus:members "$1"); if role_is_std "$r"; then echo "$r"; return; fi; b=$(rc HGET "bus:role:$1" base); echo "${b:-worker}"; }
+role_accepts() { rc HGET "bus:role:$1" accepts; }
+valid_types_csv() { local t; for t in ${1//,/ }; do case "$TYPES" in *" $t "*) ;; *) echo "loại tin không hợp lệ: $t (thuộc:$TYPES)" >&2; return 1 ;; esac; done; }
+
+cmd_profile() {
+  local sub=${1:-show}; shift || true
+  local top; top=$(git_top "$PWD"); local pf="$top/.claude/bus-name"
+  case "$sub" in
+    suggest) # in dữ liệu để Claude hỏi chốt hồ sơ — KHÔNG đoán danh tính
+      local spf ssn="" shared_fallback=1; spf=$(session_load "$top"); [ -n "$spf" ] && [ -f "$spf" ] && { pf=$spf; ssn="bền"; shared_fallback=0; } || { spf="$top/.claude/bus-name.d/$(session_pid $$)"; [ -f "$spf" ] && { pf=$spf; ssn="pid"; shared_fallback=0; }; }
+      local repo chan branch remote on free mgr sn sr srp sch sdesc sb sacc ss="none" n r chans
+      repo=$(basename "$top"); chan=$(sanitize_channel "$repo"); branch=$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null)
+      remote=$(git -C "$top" remote get-url origin 2>/dev/null)
+      on=$(online_names | paste -sd,)
+      free=""; mgr=""
+      while IFS=$'\t' read -r n r; do
+        [ -n "$n" ] || continue
+        case ",$on," in *",$n,"*) ;; *) free+="${free:+,}$n" ;; esac
+        [ "$r" = manager ] && mgr+="${mgr:+,}$n"
+      done < <(roster_pairs)
+      chans=$({ roster_pairs | cut -f1; online_names; } | sed -n 's/.*@//p' | sort -u | paste -sd,)
+      sn=$(pf_get "$pf" name); sr=$(pf_get "$pf" role); srp=$(pf_get "$pf" repo); sch=$(pf_get "$pf" channel)
+      sdesc=$(pf_get "$pf" role_desc); sb=$(pf_get "$pf" role_base); sacc=$(pf_get "$pf" accepts)
+      if [ -n "$sn" ]; then case ",$on," in *",$sn,"*) ss="taken" ;; *) ss="free" ;; esac; fi
+      # File chung .claude/bus-name bị phiên khác cùng repo ghi đè → không đáng tin khi chưa có hồ sơ
+      # session/pid. Nếu saved_name đang online (taken = phiên khác canh) thì bỏ gợi ý, hỏi lại 3 câu.
+      if [ "$shared_fallback" = 1 ] && [ "$ss" = taken ]; then
+        sn=""; sr=""; srp=""; sch=""; sdesc=""; sb=""; sacc=""; ss="none"; ssn=""
+      fi
+      echo "cwd=$PWD"; echo "repo_dir=$top"; echo "repo=$repo"; echo "channel_default_for_cwd=$chan"; echo "branch=${branch:-?}"; echo "remote=${remote:--}"
+      echo "profile_file=$pf"
+      echo "saved_name=${sn:--}"; echo "saved_role=${sr:--}"; echo "saved_channel=${sch:--}"; echo "saved_repo=${srp:--}"
+      echo "saved_role_desc=${sdesc:--}"; echo "saved_role_base=${sb:--}"; echo "saved_accepts=${sacc:--}"; echo "saved_status=$ss"; echo "saved_session=${ssn:--}"
+      local plain; plain=$(roster_pairs | cut -f1 | grep -v '@' | paste -sd,)
+      echo "roster_plain=${plain:--}"   # tên trơn đã có trong roster: mặc định channel=default để nối tiếp, KHÔNG tách @channel
+      echo "known_channels=${chans:--}"; echo "online=${on:--}"; echo "free_roster=${free:--}"; echo "managers=${mgr:--}"
+      echo "ACTION_REQUIRED=hỏi người dùng 3 câu (channel→NAME→vai) bằng AskUserQuestion; cấm lấy tên từ persona/memory/tài liệu repo; không mở đầu bằng \"tôi là X\"" ;;
+    save) # profile save NAME ROLE [--channel DIR|default] [--desc TEXT] [--base manager|worker|reviewer] [--accepts T1,T2]
+      local -a pos=(); local desc="" base="" accepts="" channel="" newp=0 chrole=0 secmgr=0 palias=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --desc) desc=${2:?--desc TEXT}; shift ;; --base) base=${2:?--base ROLE}; shift ;;
+          --accepts) accepts=${2:?--accepts T1,T2}; shift ;; --channel) channel=${2:?--channel DIR|default}; shift ;;
+          --new-person) newp=1 ;; --change-role) chrole=1 ;; --second-manager) secmgr=1 ;; --alias) palias=${2:?--alias "a,b"}; shift ;;
+          *) pos+=("$1") ;;
+        esac; shift
+      done
+      local name=${pos[0]:?thiếu NAME} role=${pos[1]:?thiếu ROLE}
+      [ -n "$channel" ] || channel=${pos[2]:-}          # tương thích: tham số thứ 3 = channel DIR
+      if role_is_std "$role"; then
+        [ -z "$desc$accepts" ] || echo "ghi chú: --desc/--accepts bị bỏ qua cho vai chuẩn" >&2
+        base=$role; desc=""; accepts=""
+      else
+        [[ "$role" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { echo "ROLE tùy chỉnh: a-z 0-9 - (bắt đầu bằng chữ, ≤32), hoặc manager|worker|reviewer" >&2; return 1; }
+        [ -n "$desc" ] || { echo "vai tùy chỉnh '$role' cần --desc \"1–2 dòng trách nhiệm/quyền\"" >&2; return 1; }
+        [ -n "$base" ] || base=worker
+        role_is_std "$base" || { echo "--base phải thuộc:$ROLES_OK" >&2; return 1; }
+        [ -z "$accepts" ] || valid_types_csv "$accepts" || return 1
+        desc=$(printf %s "$desc" | tr '\n\t' '  ')
+      fi
+      local ctop="$top" cbase="default"
+      if [ -n "$channel" ] && [ "$channel" != default ]; then
+        [ -d "$channel" ] || { echo "channel DIR không tồn tại: $channel" >&2; return 1; }
+        ctop=$(git_top "$channel"); cbase=$(sanitize_channel "$(basename "$ctop")")
+        [ -n "$cbase" ] || { echo "không suy được tên channel từ $ctop" >&2; return 1; }
+        if [[ "$name" != *@* ]]; then
+          # CHỐT CỨNG: không tự tách thực thể. Tên trơn đã có trong roster ⇒ có thể là CÙNG người nối tiếp.
+          if [ -n "$(rc HGET bus:members "$name")" ] && [ $newp = 0 ]; then
+            local ost; ost=$(rc HGET "bus:status:$name" state)
+            echo "tên trơn '$name' đã có trong roster (vai $(rc HGET bus:members "$name"), $(is_online "$name" && echo online || echo offline), state=${ost:-unknown})." >&2
+            echo "  • Là CÙNG NGƯỜI nối tiếp  → dùng:  profile save $name $role --channel default   (giữ tên trơn)" >&2
+            echo "  • Là NGƯỜI MỚI ở repo khác → thêm: --new-person   (sẽ thành $name@$cbase)" >&2
+            return 4
+          fi
+          name="$name@$cbase"
+        fi
+      fi
+      valid_name "$name" || { echo "NAME không hợp lệ (a-z 0-9 _ . @ -, ≤48): $name" >&2; return 1; }
+      local rr; rr=$(rc HGET bus:members "$name")
+      if [ -n "$rr" ] && [ "$rr" != "$role" ] && [ $chrole = 0 ]; then
+        echo "'$name' đã có trong roster với vai '$rr' (bạn chọn '$role'). Nếu đổi vai có chủ ý: thêm --change-role; nếu không, dùng đúng vai cũ." >&2
+        return 5
+      fi
+      if [ "$base" = manager ]; then   # luật: mỗi project (channel) chỉ 1 manager live
+        local lm; lm=$(live_managers "$(chan_of "$name")" "$name" | paste -sd, )
+        if [ -n "$lm" ]; then
+          if [ $secmgr = 0 ]; then
+            echo "TỪ CHỐI [1 manager/project]: channel '$(chan_of "$name")' đã có manager live: $lm." >&2
+            echo "  • Nối tiếp manager đó → dùng đúng tên '$lm' (nếu watcher của nó là zombie: claude-session-bus reclaim <tên>)." >&2
+            echo "  • Người dùng CHỦ ĐỘNG muốn 2 manager → thêm --second-manager (ghi log)." >&2
+            return 6
+          fi
+          log_event "$name" manager-extra "$name" "--second-manager; live=$lm"
+        fi
+      fi
+      if is_online "$name"; then
+        echo "NAME '$name' đang được phiên khác canh ($(rc GET "bus:watch:$name")). Chọn tên khác; nếu là phiên cũ của bạn đã chết (watcher mồ côi giữ khóa mãi): claude-session-bus reclaim $name  ('who' hiện phán quyết holder)." >&2; return 3
+      fi
+      mkdir -p "$top/.claude"
+      printf 'name=%s\nrole=%s\nrole_base=%s\nrole_desc=%s\naccepts=%s\nchannel=%s\nrepo=%s\nsaved_at=%s\n' \
+        "$name" "$role" "$base" "$desc" "$accepts" "$cbase" "$ctop" "$(date -Is)" > "$pf"
+      local ex; ex=$(cd "$top" && git rev-parse --git-path info/exclude 2>/dev/null) && [ -n "$ex" ] && {
+        case "$ex" in /*) ;; *) ex="$top/$ex" ;; esac
+        mkdir -p "$(dirname "$ex")"; grep -qxF '.claude/bus-name' "$ex" 2>/dev/null || echo '.claude/bus-name' >> "$ex"; }
+      local spd; spd=$(session_pid $$); mkdir -p "$top/.claude/bus-name.d"; cp "$pf" "$top/.claude/bus-name.d/$spd"   # hồ sơ RIÊNG của phiên (file chung bị phiên khác cùng repo ghi đè)
+      grep -qxF '.claude/bus-name.d/' "$ex" 2>/dev/null || echo '.claude/bus-name.d/' >> "$ex" 2>/dev/null
+      session_store "$pf" "$top"   # v2.8.1: bản sao bền theo SESSION_ID — nạp lại vai khi khởi động lại cùng session (không hỏi lại 3 câu)
+      cmd_team add "$name" "$role" >/dev/null
+      [ -n "$palias" ] && cmd_alias add "$name" "$palias" >/dev/null
+      rc HSET "bus:role:$name" role "$role" desc "$(printf %s "$desc" | b64)" base "$base" accepts "$accepts" >/dev/null
+      log_event "$name" profile-save "$name" "role=$role base=$base channel=$cbase accepts=$accepts"
+      echo "name=$name"; echo "role=$role"; echo "base=$base"; echo "accepts=${accepts:--}"; echo "channel=$cbase"; echo "repo=$ctop"; echo "file=$pf" ;;
+    check-name) # profile check-name NAME — NAME này đã có trong roster chưa, trạng thái ra sao, ai cùng tên gốc
+      local n=${1:?thiếu NAME} ro st tk sc base same=""
+      ro=$(rc HGET bus:members "$n"); st=$(rc HGET "bus:status:$n" state); tk=$(rc HGET "bus:status:$n" task)
+      sc=$(rc HGET "bus:status:$n" since); base=${n%%@*}
+      while IFS=$'\t' read -r x _; do [ "$x" != "$n" ] && [ "${x%%@*}" = "$base" ] && same+="${same:+,}$x"; done < <(roster_pairs)
+      echo "name=$n"; echo "in_roster=$([ -n "$ro" ] && echo yes || echo no)"; echo "role=${ro:--}"
+      echo "online=$(is_online "$n" && echo yes || echo no)"; echo "state=${st:--}"; echo "task=${tk:--}"
+      echo "since=$([ -n "$sc" ] && age_since "$sc" || echo -)"; echo "same_base=${same:--}" ;;
+    show) local spf; spf=$(session_load "$top"); [ -n "$spf" ] && [ -f "$spf" ] && pf=$spf || { spf="$top/.claude/bus-name.d/$(session_pid $$)"; [ -f "$spf" ] && pf=$spf; }
+          if [ -f "$pf" ]; then cat "$pf"; else echo "(chưa có hồ sơ: $pf)"; fi ;;
+    clear) rm -f "$pf"; echo "đã xóa $pf" ;;
+    *) echo "usage: profile suggest | check-name NAME | save NAME ROLE [--channel DIR|default] [--new-person] [--change-role] [--desc T] [--base B] [--accepts T1,T2] | show | clear" >&2; return 1 ;;
+  esac
+}
+
+cmd_brief() { # brief NAME [ROLE] — gom thông tin khởi động theo vai (ROLE bỏ trống: lấy từ roster)
+  local me=${1:?thiếu NAME} role=${2:-} base acc desc
+  [ -n "$role" ] || role=$(rc HGET bus:members "$me")
+  [ -n "$role" ] || { echo "không biết vai của $me: truyền ROLE hoặc chạy profile save" >&2; return 1; }
+  if role_is_std "$role"; then base=$role; else base=$(role_base "$me"); fi
+  echo "== BRIEF $me (vai: $(safe_line "$role"), nền: $(safe_line "$base"))"
+  case "$base" in
+    worker) echo "-- LUẬT BÁO CÁO: nhận TASK → ACK ≤$((ACK_SEC/60))p; đang làm → STATUS ≤$((STATUS_SEC/60))p (hoặc khi có commit); xong → REVIEW-REQ kèm SHA + bằng chứng gate; kẹt → BLOCKED ngay; im lặng quá hạn = vi phạm (watch sẽ tự nhắc)" ;;
+    manager) echo "-- LUẬT BÁO CÁO: mỗi vòng chạy 'overdue' (ai chưa ACK ≤$((ACK_SEC/60))p / im lặng >$((STATUS_SEC/60))p / rảnh >$((IDLE_SEC/60))p) → hỏi/giao ngay; báo người dùng khi worker xong/kẹt" ;;
+    reviewer) echo "-- LUẬT BÁO CÁO: nhận REVIEW-REQ → audit và gửi REVIEW cho TÁC GIẢ + MANAGER; ghi rõ phần đã đọc/chưa chạy" ;;
+  esac
+  if ! role_is_std "$role"; then
+    desc=$(safe_line "$(rc_safe HGET "bus:role:$me" desc | unb64)"); acc=$(safe_line "$(role_accepts "$me")")
+    echo "-- VAI TÙY CHỈNH: $(safe_line "$role") — ${desc:-?}"
+    echo "-- chỉ xử lý các loại tin: ${acc:-tất cả (theo mô tả vai)}  (ngoài vai → trả BLOCKED/INFO ngắn, đừng làm)"
+  fi
+  echo "-- tin chưa đọc: $(cmd_pending "$me")"
+  case "$base" in
+    worker)
+      echo "-- VIỆC CỦA TÔI (chưa done):"; cmd_board --for "$me"
+      echo "-- 5 tin gần nhất trong inbox:"; cmd_history "$me" 5
+      echo "-- manager trong roster: $(safe_line "$(roster_pairs | awk -F'\t' '$2=="manager"{printf "%s ",$1}')")"
+      echo "-- team:"; cmd_team ;;
+    manager)
+      echo "-- BOARD:"; cmd_board
+      echo "-- VIỆC CHƯA GIAO (open):"; cmd_board --status open
+      echo "-- team (ai rảnh → giao việc ngay):"; cmd_team
+      echo "-- 5 tin gần nhất trong inbox:"; cmd_history "$me" 5 ;;
+    reviewer)
+      echo "-- REVIEW-REQ ĐANG CHỜ (30 tin gần nhất):"
+      local h; h=$(cmd_history "$me" 30); grep '\[REVIEW-REQ\]' <<<"$h" || echo "(không có)"
+      echo "-- task đang review/verify:"; cmd_board --status review; cmd_board --status verify
+      echo "-- team:"; cmd_team ;;
+  esac
+}
+
+cmd_overdue() { # overdue [--ack S] [--silent S] [--idle S] — manager: ai vi phạm luật báo cáo (exit 2 nếu có)
+  local ack=$ACK_SEC sil=$STATUS_SEC idl=$IDLE_SEC och; och=$(cur_channel)
+  while [ $# -gt 0 ]; do
+    case "$1" in --all) och=all ;; --channel) och=${2:?--channel NAME|default|all}; shift ;; --ack) ack=${2:?giây}; shift ;; --silent) sil=${2:?giây}; shift ;; --idle) idl=${2:?giây}; shift ;;
+      *) echo "usage: overdue [--all|--channel C] [--ack S] [--silent S] [--idle S]" >&2; return 1 ;; esac; shift
+  done
+  local t id n r st since rep up pr; local -a a o ids prs; local rows="" seen=" "
+  t=$(now)
+  mapfile -t prs < <(roster_pairs </dev/null)
+  prepare_visibility $(for pr in "${prs[@]}"; do printf '%s\n' "${pr%%$'\t'*}"; done)
+  for id in "${VIS_TASKIDS[@]}"; do
+    IFS=$'\037' read -r -a a <<<"${VIS_TASKROW[$id]}"
+    [ -n "${a[0]:-}" ] || continue
+    case "${a[1]:-}" in done|"") continue ;; esac
+    in_channel "${a[0]}" "$och" || recent_name "${a[0]}" || { [[ "${a[2]:-}" =~ ^[0-9]+$ ]] && [ $((t-${a[2]})) -le 86400 ]; } || continue
+    if [ -z "${a[3]:-}" ] && [[ "${a[2]:-}" =~ ^[0-9]+$ ]] && [ $((t-${a[2]})) -ge "$ack" ]; then
+      rows+="CHƯA-ACK"$'\t'"${a[0]}"$'\t'"$id"$'\t'"$(human_age $((t-${a[2]}))) từ lúc giao (luật ≤$((ack/60))p)"$'\n'
+    fi
+  done
+  for pr in "${prs[@]}"; do
+    n=${pr%%$'\t'*}; r=${pr#*$'\t'}
+    [ -n "$n" ] || continue
+    visible "$n" "$och" || continue
+    IFS=$'\037' read -r -a o <<<"${VIS_STAT[$n]:-}"
+    st=${o[0]:-}; since=${o[1]:-}; rep=${o[2]:-}; up=${o[3]:-}
+    [ -n "$rep" ] || rep=$up
+    local beat; beat=$(rc GET "bus:wbeat:$n" </dev/null)
+    if [ "$st" = busy ] || { [ "$st" = idle ] && [[ "$beat" =~ ^[0-9]+$ ]] && ! is_online "$n" && [ "$(role_base "$n")" = worker ] && [ $((t-beat)) -le 86400 ] && [[ "$(cmd_pending "$n")" =~ pending\ [1-9]|lag\ [1-9] ]]; }; then
+      if ! is_online "$n"; then
+        if [[ "$beat" =~ ^[0-9]+$ ]]; then
+          rows+="WATCHER-CHẾT"$'\t'"$n"$'\t'"${o[4]:--}"$'\t'"watcher tắt từ $(date -d "@$beat" +%H:%M:%S) ($(human_age $((t-beat))) trước), tin vào hòm thư không ai đọc — gọi dậy"$'\n'
+        else rows+="BUSY-OFFLINE"$'\t'"$n"$'\t'"${o[4]:--}"$'\t'"khai $st nhưng không có phiên canh (không rõ tắt từ lúc nào: watcher bản cũ)"$'\n'; fi
+      fi
+      if [ "$st" = busy ] && is_online "$n" && [[ "$rep" =~ ^[0-9]+$ ]] && [ $((t-rep)) -ge "$sil" ] && [[ "$seen" != *" $n "* ]]; then
+        seen+="$n "; rows+="IM-LẶNG"$'\t'"$n"$'\t'"${o[4]:--}"$'\t'"$(human_age $((t-rep))) chưa báo (luật STATUS ≤$((sil/60))p)"$'\n'
+      fi
+    elif [ "$st" = idle ] && [ "$(role_base "$n")" = worker ] && [[ "$since" =~ ^[0-9]+$ ]] && [ $((t-since)) -ge "$idl" ]; then
+      rows+="RẢNH-LÂU"$'\t'"$n"$'\t'"-"$'\t'"idle $(human_age $((t-since))) — giao việc (luật ≤$((idl/60))p)"$'\n'
+    fi
+  done
+  if [ -z "$rows" ]; then echo "OK: không ai vi phạm luật báo cáo (ACK ≤$((ack/60))p, STATUS ≤$((sil/60))p, rảnh ≤$((idl/60))p)"; return 0; fi
+  { printf 'LOẠI\tNGƯỜI\tTASK\tCHI TIẾT\n'; printf %s "$rows"; } | table
+  return 2
+}
+
+# ───────────── v2.7: phiên (sessions), hoạt động thật, 1 manager/project, bắt tay vào phòng ─────────────
+chan_of() { case "$1" in *@*) echo "${1#*@}" ;; *) echo default ;; esac; }
+# Phiên Claude chứa watcher = tổ tiên gần nhất tên 'claude' (đổi khi khởi động lại phiên, KHÔNG đổi khi Monitor re-arm).
+session_pid() { local p=$1 c i; for i in 1 2 3 4 5 6 7 8; do p=$(proc_ppid "$p"); { [ -n "$p" ] && [ "$p" != 1 ]; } || break; c=$(proc_comm "$p"); case "$c" in claude|claude-*) echo "$p"; return ;; esac; done; proc_ppid "$1"; }
+# Session Claude Code bền vững qua restart (CLAUDE_CODE_SESSION_ID). pid đổi mỗi restart;
+# session_id không đổi → dùng làm khóa hồ sơ bền để nạp lại vai khi khởi động lại cùng session.
+session_id() { printf '%s' "${CLAUDE_CODE_SESSION_ID:-}"; }
+# session_store <pf-file> <top>: lưu bản sao hồ sơ vào .claude/bus-session/<SESSION_ID> (bền qua restart).
+session_store() {
+  local pf=$1 top=$2 sid; sid=$(session_id); [ -n "$sid" ] || return 0
+  local d="$top/.claude/bus-session"; mkdir -p "$d"; cp "$pf" "$d/$sid"
+  local ex; ex=$(cd "$top" && git rev-parse --git-path info/exclude 2>/dev/null) && [ -n "$ex" ] && {
+    case "$ex" in /*) ;; *) ex="$top/$ex" ;; esac; mkdir -p "$(dirname "$ex")"; grep -qxF '.claude/bus-session/' "$ex" 2>/dev/null || echo '.claude/bus-session/' >> "$ex"; }
+}
+# session_load <top>: in đường dẫn hồ sơ bền theo SESSION_ID nếu có, rỗng nếu không.
+session_load() {
+  local top=$1 sid; sid=$(session_id); [ -n "$sid" ] || return 0
+  local f="$top/.claude/bus-session/$sid"; [ -f "$f" ] && echo "$f"
+}
+# Hoạt động thật = lần cuối GỬI (send) hoặc NHẬN (watch in tin) — khác 'status set'.
+mark_active() { rc HSET "bus:status:$1" active_at "$(now)" >/dev/null 2>&1 </dev/null || true; }
+join_state() { case "$(rc HGET "bus:join:$1" state </dev/null)" in ready) echo ready ;; wait-welcome) echo chờ-welcome ;; wait-echo) echo chưa-echo ;; *) echo - ;; esac; }
+# sess_info NAME → SI_VERD SI_WPID SI_SPID SI_HOST SI_AGE SI_ACT SI_JOIN SI_CLIENT
+sess_info() {
+  local n=$1 o a; local -a m
+  SI_VERD=offline; SI_WPID=-; SI_SPID=-; SI_HOST=-; SI_AGE=-; SI_ACT=-; SI_CLIENT=-
+  o=$(rc GET "bus:watch:$n" </dev/null)
+  if [ -n "$o" ]; then
+    SI_VERD=$(watcher_verdict "$n" "$o"); SI_WPID=${o##*:}; SI_HOST=${o%%:*}
+    mapfile -t m < <(rc HMGET "bus:wmeta:$n" started spid client </dev/null)
+    [[ "${m[0]:-}" =~ ^[0-9]+$ ]] && SI_AGE=$(human_age $(( $(now)-m[0] )))
+    SI_SPID=${m[1]:--}; [ -n "$SI_SPID" ] || SI_SPID=-
+    # shellcheck disable=SC2034  # SI_CLIENT là output cho caller
+    SI_CLIENT=${m[2]:-<2.7}
+  fi
+  a=$(rc HGET "bus:status:$n" active_at </dev/null); [[ "$a" =~ ^[0-9]+$ ]] && SI_ACT=$(human_age $(( $(now)-a )))
+  SI_JOIN=$(join_state "$n")
+}
+# Manager live (watcher live/remote) cùng channel, trừ EXCLUDE.
+live_managers() { # live_managers CHANNEL [EXCLUDE]
+  local ch=$1 ex=${2:-} n o v; local -a prs; mapfile -t prs < <(roster_pairs </dev/null)
+  for n in "${prs[@]}"; do n=${n%%$'\t'*}
+    [ -n "$n" ] && [ "$n" != "$ex" ] || continue
+    [ "$(chan_of "$n")" = "$ch" ] || continue
+    [ "$(role_base "$n" </dev/null)" = manager ] || continue
+    o=$(rc GET "bus:watch:$n" </dev/null); [ -n "$o" ] || continue
+    v=$(watcher_verdict "$n" "$o"); case "$v" in live|remote) echo "$n" ;; esac
+  done
+}
+manager_guard_watch() { # cảnh báo (không chặn) khi manager thứ 2 bật watch trong cùng project
+  local me=$1 lm; [ "$(role_base "$me" </dev/null)" = manager ] || return 0
+  lm=$(live_managers "$(chan_of "$me")" "$me" | paste -sd, )
+  [ -n "$lm" ] || return 0
+  echo "CẢNH BÁO [1 manager/project] channel '$(chan_of "$me")' đã có manager live: $lm. Mỗi project chỉ 1 manager: hỏi người dùng giữ ai; phiên kia nếu zombie thì 'claude-session-bus reclaim <tên>'."
+  log_event "$me" manager-extra "$me" "live=$lm" </dev/null
+}
+
+# ── bắt tay: HELLO → WELCOME(welcome_id) → JOINED(echo) → ready ──
+join_target() { # chọn 1 người chào: manager live cùng channel (ưu tiên client ≥2.7) → thành viên live cùng channel → live bất kỳ
+  local me=$1 ch n o v mg cl; local -a ks; ch=$(chan_of "$me")
+  mapfile -t ks < <(rc --scan --pattern 'bus:watch:*' </dev/null | sed 's/^bus:watch://' | sort)
+  for pass in mgr-new mgr same-new same any-new any; do
+    for n in "${ks[@]}"; do
+      [ -n "$n" ] && [ "$n" != "$me" ] || continue
+      o=$(rc GET "bus:watch:$n" </dev/null); [ -n "$o" ] || continue
+      v=$(watcher_verdict "$n" "$o"); [ "$v" = live ] || continue    # chỉ watcher SỐNG mới được chào (zombie/remote không tính)
+      cl=$(rc HGET "bus:wmeta:$n" client </dev/null)
+      mg=$(role_base "$n" </dev/null)
+      case $pass in
+        mgr-new)  [ "$(chan_of "$n")" = "$ch" ] && [ "$mg" = manager ] && [ -n "$cl" ] && { echo "$n"; return; } ;;
+        mgr)      [ "$(chan_of "$n")" = "$ch" ] && [ "$mg" = manager ] && { echo "$n"; return; } ;;
+        same-new) [ "$(chan_of "$n")" = "$ch" ] && [ -n "$cl" ] && { echo "$n"; return; } ;;
+        same)     [ "$(chan_of "$n")" = "$ch" ] && { echo "$n"; return; } ;;
+        any-new)  [ -n "$cl" ] && { echo "$n"; return; } ;;
+        any)      echo "$n"; return ;;
+      esac
+    done
+  done
+}
+join_begin() {
+  local me=$1 spid=$W_SPID host repo why warn="" pf pn prp role tgt base; local -a j
+  host=$(hostname -s); repo=$W_REPO
+  mapfile -t j < <(rc_safe HMGET "bus:join:$me" state spid host repo </dev/null)
+  # Cùng phiên Claude (chỉ re-arm Monitor) và đã ready → không bắt tay lại.
+  if [ "${j[0]:-}" = ready ] && [ "${j[1]:-}" = "$spid" ] && [ "${j[2]:-}" = "$host" ] && [ "${j[3]:-}" = "$repo" ]; then return 0; fi
+  why="mới vào"; [ -n "${j[0]:-}" ] && why="khởi động lại/đổi phiên (cũ: pid=${j[1]:-?} máy=${j[2]:-?} repo=${j[3]:-?})"
+  pf="$repo/.claude/bus-name"; pn=$(pf_get "$pf" name); prp=$(pf_get "$pf" repo)
+  [ -n "$pn" ] && [ "$pn" != "$me" ] && warn+="hồ sơ repo ghi name=$pn nhưng phiên đang canh '$me'; "
+  [ -n "$prp" ] && [ "$prp" != "$repo" ] && warn+="hồ sơ ghi repo=$prp nhưng cwd ở $repo; "
+  role=$(rc HGET bus:members "$me" </dev/null)
+  [ -n "$role" ] || warn+="'$me' chưa có trong roster (chưa profile save → vai '?'); "
+  base=${me%%@*}
+  [[ "$me" == *@* ]] && [ -n "$(rc HGET bus:members "$base" </dev/null)" ] && warn+="tên trơn '$base' đã có trong roster — cùng người thì dùng tên trơn, đừng tách @channel; "
+  rc DEL "bus:join:$me" >/dev/null </dev/null
+  rc HSET "bus:join:$me" state wait-welcome spid "$spid" host "$host" repo "$repo" hello_at "$(now)" why "$why" warn "$warn" >/dev/null </dev/null
+  tgt=$(join_target "$me")
+  if [ -z "$tgt" ]; then
+    rc HSET "bus:join:$me" state ready ready_at "$(now)" reason "không có thành viên live khác" >/dev/null </dev/null
+    log_event "$me" join-ready "$me" "tự ready: không có thành viên live khác ($why)" </dev/null
+    echo "JOIN $me: ready — phòng không có ai live để chào (đã ghi log).${warn:+ CẢNH BÁO hồ sơ: $warn}"
+    return 0
+  fi
+  rc HSET "bus:join:$me" target "$tgt" >/dev/null </dev/null
+  printf 'name: %s\nrole: %s\nrepo: %s\nsession_pid: %s @%s\nlý do: %s\n%s' "$me" "${role:-?}" "$repo" "$spid" "$host" "$why" "${warn:+CẢNH BÁO hồ sơ: $warn
+}" | CSB_INTERNAL_FROM=1 cmd_send -t HELLO "$tgt" "$me" "[HELLO] $me (${role:-?}) vào phòng — chờ WELCOME" >/dev/null
+  log_event "$me" join-hello "$me" "to=$tgt $why" </dev/null
+  echo "JOIN $me: đã gửi HELLO tới $tgt, chờ WELCOME (≤$((JOIN_WELCOME_SEC/60))p).${warn:+ CẢNH BÁO hồ sơ: $warn}"
+}
+join_tick() { # gọi mỗi vòng watch: quá hạn chờ WELCOME → ALERT manager + in cho người dùng
+  local me=$1 t; local -a j; t=$(now)
+  [ $((t-${JT_LAST:-0})) -ge 15 ] || return 0; JT_LAST=$t
+  mapfile -t j < <(rc_safe HMGET "bus:join:$me" state hello_at alerted target </dev/null)
+  [ "${j[0]:-}" = wait-welcome ] && [[ "${j[1]:-}" =~ ^[0-9]+$ ]] && [ -z "${j[2]:-}" ] || return 0
+  [ $((t-j[1])) -ge "$JOIN_WELCOME_SEC" ] || return 0
+  rc HSET "bus:join:$me" alerted "$t" >/dev/null </dev/null
+  local m; local -a prs; mapfile -t prs < <(roster_pairs </dev/null)
+  for m in "${prs[@]}"; do [ "${m#*$'\t'}" = manager ] && [ "${m%%$'\t'*}" != "$me" ] && \
+    echo "$me đã HELLO tới ${j[3]:-?} $(human_age $((t-j[1]))) mà chưa ai WELCOME. Người chào: claude-session-bus welcome $me <TÊN_BẠN>" \
+    | CSB_INTERNAL_FROM=1 cmd_send -t ALERT "${m%%$'\t'*}" "$me" "[ALERT] bắt tay: $me chưa được WELCOME sau $(human_age $((t-j[1])))" >/dev/null; done
+  log_event "$me" join-timeout "$me" "target=${j[3]:-?}" </dev/null
+  echo "ALERT [bắt tay] chưa ai WELCOME '$me' sau $(human_age $((t-j[1]))) (đã báo manager). BÁO NGƯỜI DÙNG; chưa ready thì manager không giao việc được."
+}
+cmd_welcome() { # welcome NEW FROM — gửi gói nhập môn (watcher bản mới tự gọi khi nhận HELLO)
+  local new=${1:?thiếu NAME người mới} from=${2:?thiếu NAME người chào} wid st mgr repo
+  valid_name "$new" && valid_name "$from" || { echo "NAME không hợp lệ" >&2; return 1; }
+  st=$(rc HGET "bus:join:$new" state </dev/null)
+  case "$st" in wait-welcome|wait-echo) ;; ready) echo "$new đã ready — không cần WELCOME" >&2; return 0 ;; *) echo "$new chưa HELLO (chưa watch bằng client ≥2.7)" >&2; return 1 ;; esac
+  wid="w$(date +%s)$RANDOM"; repo=$(rc HGET "bus:join:$new" repo </dev/null)
+  mgr=$(live_managers "$(chan_of "$new")" | paste -sd, )
+  rc HSET "bus:join:$new" state wait-echo welcome_id "$wid" welcomer "$from" welcome_at "$(now)" >/dev/null </dev/null
+  {
+    echo "welcome_id: $wid"
+    echo "repo của bạn: ${repo:-?}"
+    echo "manager live của project: ${mgr:-(không có — báo người dùng)}  → mọi ACK/STATUS/BLOCKED/REVIEW-REQ gửi ĐÚNG tên này"
+    echo "LUẬT: ACK ≤$((ACK_SEC/60))p sau TASK · STATUS ≤$((STATUS_SEC/60))p khi busy · xong → REVIEW-REQ kèm SHA + bằng chứng · kẹt → BLOCKED ngay · không push khi chưa có lệnh"
+    local rules; rules=$(safe_line "$(rc_safe GET bus:rules </dev/null | unb64)"); [ -n "$rules" ] && echo "LUẬT PROJECT: $rules"
+    echo "-- việc đang mở của bạn:"; cmd_board --for "$new" </dev/null
+    echo "-- đang online:"; cmd_team </dev/null | sed -n '/^RẢNH\|^ĐANG LÀM\|^KẸT\|^OFFLINE/p'
+    echo "XÁC NHẬN (bắt buộc): claude-session-bus joined $new $wid \"đã đọc: <1 câu>\""
+  } | CSB_INTERNAL_FROM=1 cmd_send -t WELCOME "$new" "$from" "[WELCOME] chào $new — xác nhận bằng joined $wid" >/dev/null
+  log_event "$from" join-welcome "$new" "wid=$wid" </dev/null
+  echo "đã WELCOME $new (welcome_id=$wid)"
+}
+join_auto_welcome() { # watcher (bản mới, đang sống) của người được chọn tự chào — không cần Claude ra tay
+  local me=$1 new=$2 tgt; [ -n "$new" ] || return 0
+  tgt=$(rc HGET "bus:join:$new" target </dev/null)
+  [ "$tgt" = "$me" ] || return 0
+  [ "$(rc HGET "bus:join:$new" state </dev/null)" = wait-welcome ] || return 0
+  echo "  (tự động) $(cmd_welcome "$new" "$me" 2>&1)"
+}
+cmd_joined() { # joined NAME WELCOME_ID "đã đọc: ..." — echo hoàn tất bắt tay
+  local me=${1:?thiếu NAME} wid=${2:?thiếu WELCOME_ID} msg=${3:-đã đọc gói nhập môn}; local -a j
+  mapfile -t j < <(rc_safe HMGET "bus:join:$me" state welcome_id welcomer </dev/null)
+  [ "${j[0]:-}" = wait-echo ] || { echo "không ở bước chờ echo (state=${j[0]:--})" >&2; return 1; }
+  [ "${j[1]:-}" = "$wid" ] || { echo "welcome_id không khớp (đúng: tin WELCOME mới nhất)" >&2; return 1; }
+  rc HSET "bus:join:$me" state ready ready_at "$(now)" >/dev/null
+  printf '%s\n' "$msg" | CSB_INTERNAL_FROM=1 cmd_send -t JOINED "${j[2]}" "$me" "[JOINED] $me đã đọc WELCOME $wid — ready" >/dev/null
+  log_event "$me" join-ready "$me" "wid=$wid welcomer=${j[2]}"
+  echo "JOIN $me: ready (đã echo cho ${j[2]})"
+}
+
+cmd_sessions() { # sessions [--all] — bảng phiên để dọn zombie
+  local all=0 n flags rows="" ch; [ "${1:-}" = --all ] && all=1
+  local -a names; declare -A LMC
+  mapfile -t names < <({ rc HKEYS bus:members; rc --scan --pattern 'bus:watch:*' | sed 's/^bus:watch://'; } </dev/null | sort -u)
+  for n in "${names[@]}"; do [ -n "$n" ] || continue   # đếm manager live theo channel
+    o=$(rc GET "bus:watch:$n" </dev/null); [ -n "$o" ] || continue
+    [ "$(role_base "$n" </dev/null)" = manager ] || continue
+    case "$(watcher_verdict "$n" "$o")" in live|remote) ch=$(chan_of "$n"); LMC[$ch]=$(( ${LMC[$ch]:-0}+1 )) ;; esac
+  done
+  local plain; plain=" $(printf '%s\n' "${names[@]}" | grep -v @ | paste -sd' ') "
+  for n in "${names[@]}"; do [ -n "$n" ] || continue
+    sess_info "$n"
+    [ $all = 1 ] || [ "$SI_VERD" != offline ] || continue
+    local role; role=$(rc HGET bus:members "$n" </dev/null); [ -n "$role" ] || role="?"
+    local lag; lag=$(rc XINFO GROUPS "bus:inbox:$n" 2>/dev/null </dev/null | paste -sd' ' | grep -oE 'lag [0-9]+' | head -1 | cut -d' ' -f2)
+    flags=""
+    case "$SI_VERD" in orphan|detached|dead) flags+="ZOMBIE(reclaim $n) " ;; esac
+    [ "$role" = "?" ] && flags+="VAI-? "
+    ch=$(chan_of "$n")
+    [ "$(role_base "$n" </dev/null)" = manager ] && [ "${LMC[$ch]:-0}" -gt 1 ] && case "$SI_VERD" in live|remote) flags+="MANAGER-THỪA "; esac
+    [[ "$n" == *@* ]] && [[ "$plain" == *" ${n%%@*} "* ]] && flags+="TRÙNG-GỐC(${n%%@*}) "
+    if [ "$SI_VERD" != offline ] && [ "$SI_JOIN" != ready ]; then
+      if [ "$SI_JOIN" = - ]; then flags+="CLIENT-CŨ(re-arm watch) "; else flags+="CHƯA-READY "; fi
+    fi
+    rows+="$n"$'\t'"$role"$'\t'"$SI_VERD"$'\t'"$SI_WPID"$'\t'"$SI_SPID"$'\t'"$SI_HOST"$'\t'"$SI_AGE"$'\t'"${lag:--}"$'\t'"$SI_ACT"$'\t'"$SI_JOIN"$'\t'"${flags:--}"$'\n'
+  done
+  [ -n "$rows" ] || { echo "(không có phiên nào đang canh; --all để xem cả roster)"; return 0; }
+  { printf 'NAME\tROLE\tSTATE\tWPID\tSESSION\tHOST\tWATCH\tUNREAD\tLAST-ACTIVE\tJOIN\tFLAGS\n'; printf %s "$rows"; } | table
+  echo "STATE: live|detached|orphan|dead|remote|offline · WATCH = tuổi watcher · LAST-ACTIVE = lần cuối gửi/nhận tin thật · JOIN: ready|chờ-welcome|chưa-echo|- (chưa bắt tay/client cũ)"
+}
+
+# ───────────── v2.8: phòng chung (room), biệt danh (alias), dọn phiên (kill/gc), send an toàn ─────────────
+lc() { printf %s "$1" | tr '[:upper:]' '[:lower:]' | sed 's/Ô/ô/g; s/Ơ/ơ/g; s/Â/â/g; s/Ă/ă/g; s/Đ/đ/g; s/Ê/ê/g; s/Ư/ư/g'; }
+aliases_of() { rc SMEMBERS "bus:alias:$1" </dev/null; }
+cmd_alias() { # alias add NAME "a,b" | rm NAME a | list [NAME]
+  local sub=${1:-list}; shift || true
+  case "$sub" in
+    add) local n=${1:?thiếu NAME} a; valid_name "$n" || { echo "NAME không hợp lệ" >&2; return 1; }
+         IFS=, read -ra A <<<"${2:?thiếu \"a,b\"}"
+         for a in "${A[@]}"; do a=$(lc "$(printf %s "$a" | sed 's/^ *//; s/ *$//')"); [ -n "$a" ] && rc SADD "bus:alias:$n" "$a" >/dev/null; done
+         log_event "$(actor)" alias-add "$n" "$2"; echo "alias $n: $(aliases_of "$n" | paste -sd, )" ;;
+    rm)  local n=${1:?thiếu NAME}; rc SREM "bus:alias:$n" "$(lc "${2:?thiếu alias}")" >/dev/null; log_event "$(actor)" alias-rm "$n" "$2"; echo "alias $n: $(aliases_of "$n" | paste -sd, )" ;;
+    list) local n k; if [ -n "${1:-}" ]; then echo "$1: $(aliases_of "$1" | paste -sd, )"; return; fi
+         rc --scan --pattern 'bus:alias:*' </dev/null | sort | while read -r k; do n=${k#bus:alias:}; echo "$n: $(aliases_of "$n" | paste -sd, )"; done ;;
+    *) echo "usage: alias add NAME \"a,b\" | rm NAME a | list [NAME]" >&2; return 1 ;;
+  esac
+}
+# Tên → tên thật: tên trong roster/đang canh; @manager|@reviewer|@worker (live, cùng channel người gửi); biệt danh (duy nhất).
+resolve_to() { # resolve_to TO FROM → in tên thật; exit 1 nếu mơ hồ/không thấy (in lý do ra stderr)
+  local to=$1 from=$2 n hits="" k
+  case "$to" in
+    @manager|@reviewer|@worker)
+      local want=${to#@} ch o v; ch=$(chan_of "$from"); local -a prs; mapfile -t prs < <(roster_pairs </dev/null)
+      for n in "${prs[@]}"; do n=${n%%$'\t'*}; [ "$(chan_of "$n")" = "$ch" ] || continue
+        [ "$(role_base "$n" </dev/null)" = "$want" ] || continue
+        o=$(rc GET "bus:watch:$n" </dev/null); [ -n "$o" ] || continue
+        v=$(watcher_verdict "$n" "$o"); [ "$v" = live ] || [ "$v" = remote ] || continue
+        hits+="${hits:+ }$n"; done
+      [ -n "$hits" ] || { echo "không có $want live trong channel $ch" >&2; return 1; }
+      [[ "$hits" != *" "* ]] || { echo "nhiều $want live: $hits — gửi đích danh 1 tên" >&2; return 1; }
+      echo "$hits"; return 0 ;;
+  esac
+  if [ -n "$(rc HGET bus:members "$to" </dev/null)" ] || [ "$(rc EXISTS "bus:watch:$to" </dev/null)" = 1 ]; then echo "$to"; return 0; fi
+  local l; l=$(lc "$to")
+  while read -r k; do [ -n "$k" ] || continue; [ "$(rc SISMEMBER "$k" "$l" </dev/null)" = 1 ] && hits+="${hits:+ }${k#bus:alias:}"; done < <(rc --scan --pattern 'bus:alias:*' </dev/null)
+  [ -n "$hits" ] && { [[ "$hits" != *" "* ]] && { echo "$hits"; return 0; }; echo "biệt danh '$to' trùng nhiều người: $hits" >&2; return 1; }
+  echo "$to"; return 0   # tên mới (hàng đợi offline như cũ)
+}
+near_names() { # tên khác cùng gốc / chứa nhau / chung biệt danh — để cảnh báo gửi nhầm
+  local to=$1 n b tb; tb=${to%%@*}; tb=${tb//-/}
+  { rc HKEYS bus:members; rc --scan --pattern 'bus:watch:*' | sed 's/^bus:watch://'; } </dev/null | sort -u | while read -r n; do
+    [ -n "$n" ] && [ "$n" != "$to" ] || continue; b=${n%%@*}; b=${b//-/}
+    if [ "$b" = "$tb" ] || [[ ${#tb} -ge 3 && "$b" == *"$tb"* ]] || [[ ${#b} -ge 3 && "$tb" == *"$b"* ]]; then echo "$n"; fi
+  done
+}
+
+room_match() { # room_match ME TEXT → 0 nếu câu hỏi gọi tới mình (tên/gốc/biệt danh/vai/câu chung)
+  local me=$1 t; t=" $(lc "$2") "; local base=${me%%@*} a role st
+  [[ "$t" == *"$(lc "$me")"* || "$t" == *"$(lc "$base")"* ]] && return 0
+  while read -r a; do [ -n "$a" ] && [[ "$t" == *"$a"* ]] && return 0; done < <(aliases_of "$me")
+  role=$(role_base "$me" </dev/null)
+  case "$role" in
+    manager) [[ "$t" =~ (quản\ lý|manager|điều\ phối) ]] && return 0 ;;
+    reviewer) [[ "$t" =~ (reviewer|review|kiểm\ duyệt|audit) ]] && return 0 ;;
+    worker) [[ "$t" =~ (worker|người\ làm) ]] && return 0 ;;
+  esac
+  [[ "$t" =~ (ai\ online|ai\ có\ mặt|điểm\ danh|mọi\ người|tất\ cả) ]] && return 0
+  if [[ "$t" =~ (ai\ rảnh|ai\ đang\ rảnh|rảnh\ không) ]]; then st=$(rc HGET "bus:status:$me" state </dev/null); [ "$st" = idle ] && return 0; fi
+  return 1
+}
+room_autoreply() { # watcher tự trả lời câu hỏi phòng khớp mình (≤ vài giây)
+  local me=$1 asker=$2 rid=$3; local -a o; mapfile -t o < <(rc HMGET "bus:status:$me" state task title </dev/null)
+  local t; t=$(printf %s "${o[2]:-}" | unb64)
+  printf 'name: %s\nrole: %s\nstate: %s%s\n' "$me" "$(rc HGET bus:members "$me" </dev/null)" "${o[0]:-unknown}" "${o[1]:+ task ${o[1]}${t:+ — $t}}" \
+    | CSB_INTERNAL_FROM=1 cmd_send -t ANSWER -k room "$asker" "$me" "[ROOM] $me trả lời: $(rc HGET bus:members "$me" </dev/null), ${o[0]:-unknown}${o[1]:+ ${o[1]}}" "$rid" >/dev/null
+}
+cmd_room() { # room say [--room R] FROM "câu hỏi"
+  local sub=${1:-}; shift || true
+  [ "$sub" = say ] || { echo "usage: room say FROM \"câu hỏi\"   (phát cho mọi phiên live; phiên khớp tự trả lời ANSWER task=room)" >&2; return 1; }
+  [ "${1:-}" = --room ] && shift 2   # 1 phòng chung/máy; giữ cờ cho tương thích
+  local from=${1:?thiếu FROM} q=${2:?thiếu câu hỏi} n o v cnt=0 skip="" rid
+  rid="r$(date +%s)$RANDOM"
+  while read -r n; do [ -n "$n" ] && [ "$n" != "$from" ] || continue
+    o=$(rc GET "bus:watch:$n" </dev/null); v=$(watcher_verdict "$n" "$o" </dev/null)
+    if [ "$v" != live ]; then skip+=" $n($v)"; continue; fi
+    ensure_group "$n" </dev/null
+    rc XADD "bus:inbox:$n" MAXLEN '~' 5000 '*' from "$from" to "$n" type ROOM task room subj "$(printf %s "$q" | b64)" body "" ts "$(date -Is)" reply_to "$rid" >/dev/null </dev/null
+    cnt=$((cnt+1))
+  done < <(rc --scan --pattern 'bus:watch:*' </dev/null | sed 's/^bus:watch://' | sort)
+  mark_active "$from"; log_event "$from" room-say room "$rid $q"
+  echo "room $rid: phát tới $cnt phiên live${skip:+; bỏ qua (không live):$skip}. Phiên khớp sẽ tự ANSWER task=room về inbox $from (≤30s)."
+}
+
+# sessions kill/gc — chỉ manager (CSB_NAME là manager) hoặc người dùng (CSB_BOSS=1). Mặc định chỉ đụng watcher không live.
+kill_allowed() { [ "${CSB_BOSS:-0}" = 1 ] && return 0; [ -n "${CSB_NAME:-}" ] && [ "$(role_base "$CSB_NAME" </dev/null)" = manager ] && return 0
+  echo "TỪ CHỐI: sessions kill/gc chỉ cho manager (đặt CSB_NAME=<tên manager>) hoặc người dùng (CSB_BOSS=1)" >&2; return 1; }
+sess_kill() { # sess_kill NAME FORCE REASON → 0 đã dọn, 1 từ chối
+  local n=$1 force=$2 why=${3:-} o v pid i
+  o=$(rc GET "bus:watch:$n" </dev/null); [ -n "$o" ] || { echo "'$n' không có watcher — không cần dọn"; return 0; }
+  v=$(watcher_verdict "$n" "$o"); pid=${o##*:}
+  case "$v" in
+    dead) ;;
+    orphan|detached) kill -TERM "$pid" 2>/dev/null; for i in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done; kill -KILL "$pid" 2>/dev/null ;;
+    live|remote)
+      [ "$force" = 1 ] || { echo "TỪ CHỐI: '$n' đang $v (phiên có thể còn dùng). Chỉ khi người dùng xác nhận: sessions kill $n --force" >&2; return 1; }
+      [ "$v" = live ] && kill -TERM "$pid" 2>/dev/null ;;
+  esac
+  release_lock "bus:watch:$n" "$o"; rc DEL "bus:wmeta:$n" >/dev/null </dev/null
+  log_event "$(actor)" session-kill "$n" "verdict=$v holder=$o force=$force${why:+ lý do: $why}" </dev/null
+  echo "đã dọn '$n' ($v, $o)${why:+ — $why}. Tin nó đã nuốt: history $n 25"
+}
+cmd_sessions_dispatch() {
+  case "${1:-}" in
+    kill) shift; local n=${1:?thiếu NAME} force=0 why=""; shift
+          while [ $# -gt 0 ]; do case "$1" in --force) force=1 ;; --reason) why=${2:-}; shift ;; esac; shift; done
+          kill_allowed || return 1; sess_kill "$n" "$force" "$why" ;;
+    gc) shift; local det=0 dry=0 n o v c=0
+        while [ $# -gt 0 ]; do case "$1" in --detached) det=1 ;; --dry-run) dry=1 ;; esac; shift; done
+        [ $dry = 1 ] || kill_allowed || return 1
+        while read -r n; do [ -n "$n" ] || continue; o=$(rc GET "bus:watch:$n" </dev/null); v=$(watcher_verdict "$n" "$o" </dev/null)
+          case "$v" in dead|orphan) ;; detached) [ $det = 1 ] || continue ;; *) continue ;; esac
+          c=$((c+1)); if [ $dry = 1 ]; then echo "sẽ dọn: $n ($v, $o)"; else sess_kill "$n" 0 "gc" </dev/null; fi
+        done < <(rc --scan --pattern 'bus:watch:*' </dev/null | sed 's/^bus:watch://' | sort)
+        [ $c -gt 0 ] || echo "gc: không có watcher chết/mồ côi${det:+}"; return 0 ;;
+    *) cmd_sessions "$@" ;;
+  esac
+}
+
+cmd_score() {
+  # score note NAME +N|-N "lý do": chỉ manager ghi; bảng điểm là web/score.py.
+  local sub=${1:-} me role here
+  here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/score.py"
+  case "$sub" in
+    -h|--help|help) echo "usage: claude-session-bus score note NAME +N|-N \"lý do có mã việc\""; return 0 ;;
+  esac
+  if [ "$sub" != note ]; then echo "usage: claude-session-bus score note NAME +N|-N \"lý do có mã việc\"" >&2; return 2; fi
+  shift
+  me=$(cur_profile_name)
+  role=$(rc HGET bus:members "$me" </dev/null 2>/dev/null)
+  if [ "$role" != manager ]; then echo "score note: chỉ manager được ghi điều chỉnh (vai hiện tại: ${role:-?})" >&2; return 4; fi
+  CSB_SCORE_BY="$me" exec python3 -I "$here" note "$@"
 }
 
 case "${1:-help}" in
   send) shift; cmd_send "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   history) shift; cmd_history "$@" ;;
+  ledger) shift; exec python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py" "$@" ;;
+  ask) shift; exec python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py" ask "$@" ;;
+  score) shift; cmd_score "$@" ;;   # alias: 'ask list' = 'ledger ask list'
+
+  show) shift; cmd_show "$@" ;;
   who) cmd_who ;;
+  sessions) shift; cmd_sessions_dispatch "$@" ;;
+  room) shift; cmd_room "$@" ;;
+  alias) shift; cmd_alias "$@" ;;
+  welcome) shift; cmd_welcome "$@" ;;
+  joined) shift; cmd_joined "$@" ;;
+  reclaim) shift; cmd_reclaim "$@" ;;
   pending) shift; cmd_pending "$@" ;;
   status) shift; cmd_status "$@" ;;
   team) shift; cmd_team "$@" ;;
   task) shift; cmd_task "$@" ;;
   board) shift; cmd_board "$@" ;;
+  profile) shift; cmd_profile "$@" ;;
+  brief) shift; cmd_brief "$@" ;;
+  overdue) shift; cmd_overdue "$@" ;;
   log) shift; cmd_log "$@" ;;
   doctor) cmd_doctor ;;
   version) echo "$CSB_VERSION" ;;
   *) cat >&2 <<USAGE
 claude-session-bus v$CSB_VERSION
   send [-t TYPE] [-k TASK_ID] TO FROM "tóm tắt một dòng" [REPLY_ID]   (thân tin: stdin)
-  watch NAME        # chạy bằng Monitor; mỗi tin 1 khối 'MSG ...'; xả hàng đợi chưa đọc khi khởi động
-  history NAME [N]  # N tin gần nhất (đã giải mã)
-  who               # ai đang canh
+  watch NAME [--history N] [--timeout S]   # chạy bằng Monitor; mỗi tin 1 khối 'MSG ...'; xả hàng đợi chưa đọc khi khởi động; tự thoát khi mồ côi
+  history NAME [N]  # N tin gần nhất (đã giải mã); mỗi tin có dòng [hết tin ID: N ký tự]
+  show MSG_ID [NAME]  # in nguyên văn một tin (không cắt)
+  ledger list [--status boss|team|done] [--json] | get ID | set ID --json FILE|- | update ID --json FILE|- | answers | handled ID | import FILE   # sổ việc chờ sếp (SQLite riêng ~/.local/share/claude-session-bus/ledger)
+  who               # ai đang canh + phán quyết holder: live|orphan|detached|dead|remote (+ vai, tuổi watcher, phiên, hoạt động cuối, JOIN)
+  sessions [--all]  # bảng phiên: ROLE STATE WPID SESSION HOST WATCH UNREAD LAST-ACTIVE JOIN FLAGS (ZOMBIE/MANAGER-THỪA/VAI-?/TRÙNG-GỐC)
+  sessions kill NAME [--force] [--reason R] | sessions gc [--detached] [--dry-run]   # dọn watcher (manager: CSB_NAME=<manager>, người dùng: CSB_BOSS=1); live/remote cần --force; ghi log
+  room say FROM "câu hỏi"   # phát cho mọi phiên LIVE; phiên khớp (tên/biệt danh/vai/câu chung) tự ANSWER task=room; zombie không nhận
+  alias add NAME "a,b" | alias rm NAME a | alias list [NAME]   # biệt danh: dùng được làm TO của send và để room khớp
+  send ... [--require-live] [--exact] [--no-body] [--as-other "lý do"]   # FROM phải khớp hồ sơ phiên (trong phiên Claude mà chưa có hồ sơ cũng bị chặn; CSB_STRICT_FROM=0 tắt); 1 người nhận/lệnh; stdin pipe chờ ≤CSB_STDIN_WAIT(30)s, loại TASK/REVIEW*/BLOCKED/QUESTION/ANSWER không gửi rỗng; TO nhận cả @manager/@reviewer/@worker và biệt danh; cảnh báo khi TO không live + tên gần giống
+  welcome NEW FROM  # gửi gói nhập môn cho người mới (watcher ≥2.7 tự làm khi nhận HELLO)
+  joined NAME WELCOME_ID "đã đọc: ..."   # người mới echo → ready (bắt buộc trước khi được giao TASK)
+  reclaim NAME [--force]   # lấy lại tên bị watcher zombie giữ: tự lấy khi holder chết/mồ côi; sống thì từ chối, --force mới cướp
   pending NAME      # số tin chưa đọc / đang treo
   status set NAME idle|busy|blocked|off [-k TASK] [-m "tên việc"] [-w review|verify|commit|boss|slot] [-n ghi chú]
   status NAME       # online/off, state, đang làm gì, từ bao lâu, đợi gì
-  team              # cả đội: ai rảnh/đang làm/kẹt/offline;  team add NAME ROLE | team rm NAME
-  task new ID "mô tả" | assign ID NAME [--no-notify] | move ID open|assigned|review|verify|done | done ID | show ID
-  board [--all]     # task đang mở (open→assigned→review→verify→done)
+  team [--channel REPO|default|all | --all]   # mặc định: kênh của phiên; cả đội: ai rảnh/đang làm/kẹt/offline;  team add NAME ROLE | team rm NAME
+  task new ID "mô tả" | assign ID NAME [--no-notify] [--force] | move ID open|assigned|review|verify|done | done ID | show ID
+  board [--all] [--for NAME] [--status ST]   # task đang mở (open→assigned→review→verify→done)
+  profile suggest | check-name NAME | save NAME ROLE [--channel DIR|default] [--new-person] [--change-role] [--second-manager] [--desc T] [--base B] [--accepts T1,T2] | show | clear
+                    # manager: mỗi channel 1 manager live (exit 6 nếu đã có; --second-manager để vượt có log); hồ sơ phiên (.claude/bus-name); channel = repo → NAME@repo; ROLE chuẩn hoặc tùy chỉnh (cần --desc)
+  overdue [--ack S] [--silent S] [--idle S]  # manager: ai chưa ACK/im lặng/rảnh lâu (exit 2 nếu có vi phạm); watch tự nhắc người canh
+  brief NAME [ROLE]  # gom thông tin khởi động theo vai (chuẩn hoặc tùy chỉnh)
   log [N]           # nhật ký vĩnh viễn (status/task/team)
   doctor            # tự kiểm tra kết nối + giao tin offline
 TYPE: $TYPES

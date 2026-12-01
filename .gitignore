@@ -1,8 +1,10 @@
-# Không bao giờ commit cấu hình/mật khẩu hoặc dữ liệu bus
-env
+**/claude-session-bus/env
 *.env
 .env
-**/claude-session-bus/env
+env
+# Không bao giờ commit cấu hình/mật khẩu hoặc dữ liệu bus
 *.log
 *.out
+*.pyc
+__pycache__/
 /tmp/

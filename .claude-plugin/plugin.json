@@ -1,6 +1,6 @@
 {
   "name": "claude-session-bus",
-  "version": "2.1.0",
+  "version": "2.9.0",
   "description": "Liên lạc và phân phối công việc giữa nhiều phiên Claude Code (manager/worker/reviewer) qua Redis Streams, kể cả khác config dir/subscription, khác máy.",
   "license": "MIT",
   "keywords": ["multi-session", "coordination", "redis", "dispatch", "review"]
