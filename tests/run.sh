@@ -2,6 +2,8 @@
 # GĐ1 tests — mỗi lần chạy tự dựng container Redis thử riêng và gỡ khi xong; KHÔNG đụng bus thật.
 # usage: tests/run.sh   (cần docker + image redis:7-alpine)
 set -u
+# watch → nag_check → ask overdue đọc/migrate sổ SQLite: luôn trỏ sổ tạm, không bao giờ sổ thật của người chạy test.
+export CSB_LEDGER_DIR=$(mktemp -d)/ledger   # luôn ép thư mục tạm, kể cả khi shell đã export trỏ sổ thật
 HERE=$(cd "$(dirname "$0")" && pwd)
 # Mỗi lần chạy dùng container Redis RIÊNG (csb-next-t-<pid>): tránh FLUSHALL đè nhau khi nhiều người chạy test cùng lúc.
 CT=csb-next-t-$$
@@ -105,15 +107,15 @@ $BIN profile save alice worker --channel default >/dev/null 2>&1
 ( CSB_NO_JOIN=1 timeout 4 $BIN watch alice --timeout 3 >/dev/null 2>&1 ); 
 expect "6e watch ghi bus:wbeat" $([ "$(rcx EXISTS bus:wbeat:alice)" = 1 ] && echo 0 || echo 1) ""
 
-# ---- 7. điều kiện review (a): tên trơn có việc không bị ẩn ở kênh @demo
+# ---- 7. điều kiện review (a): tên trơn có việc không bị ẩn ở kênh @ccam
 rcx FLUSHALL >/dev/null
-export CSB_CHANNEL=demo
+export CSB_CHANNEL=ccam
 NOW=$(date +%s)
-rcx HSET bus:members mgr@demo worker plain-rev reviewer stale-old worker >/dev/null
+rcx HSET bus:members mgr@ccam worker plain-rev reviewer stale-old worker >/dev/null
 rcx HSET bus:task:T1 assignee plain-rev status assigned assigned_at $((NOW-400)) >/dev/null; rcx ZADD bus:tasks $NOW T1 >/dev/null
 rcx HSET bus:status:stale-old state busy updated 1000 report_at 1000 since 1000 task OLD >/dev/null
 out=$($BIN team 2>&1)
-expect "7a team ở kênh demo vẫn thấy tên trơn đang có việc (plain-rev)" $(echo "$out" | grep -q 'plain-rev' && echo 0 || echo 1) "$out"
+expect "7a team ở kênh ccam vẫn thấy tên trơn đang có việc (plain-rev)" $(echo "$out" | grep -q 'plain-rev' && echo 0 || echo 1) "$out"
 expect "7b team ẩn tên trơn bỏ hoang lâu (stale-old)" $(echo "$out" | grep -q 'stale-old' && echo 1 || echo 0) "$out"
 out=$($BIN overdue 2>&1)
 expect "7c overdue mặc định báo CHƯA-ACK của tên trơn" $(echo "$out" | grep -q 'CHƯA-ACK.*plain-rev' && echo 0 || echo 1) "$out"
@@ -163,24 +165,24 @@ expect "9d --no-body/ </dev/null: loại TASK vẫn gửi được" $(echo "$out
 
 # ---- 10. SMOKE-FIX: dữ liệu kiểu thật (tên trơn + @kênh lẫn, nhiều kênh, nhiều task) — bắt lỗi nuốt stdin và treo
 rcx FLUSHALL >/dev/null
-export CSB_CHANNEL=demo; NOW=$(date +%s)
-for i in $(seq 1 12); do rcx HSET bus:members "w$i@demo" worker >/dev/null; done
+export CSB_CHANNEL=ccam; NOW=$(date +%s)
+for i in $(seq 1 12); do rcx HSET bus:members "w$i@ccam" worker >/dev/null; done
 for i in $(seq 1 8);  do rcx HSET bus:members "plain$i" worker >/dev/null; done
 for i in $(seq 1 10); do rcx HSET bus:members "ard$i@arduino" worker >/dev/null; done
-rcx HSET bus:members "mgr@demo" manager >/dev/null
+rcx HSET bus:members "mgr@ccam" manager >/dev/null
 for i in $(seq 1 60); do rcx HSET "bus:task:K$i" assignee "plain$(( (i % 8) + 1 ))" status assigned assigned_at $((NOW-1000000)) ack_at $((NOW-999000)) >/dev/null; rcx ZADD bus:tasks $i K$i >/dev/null; done
 rcx HSET bus:task:K99 assignee plain3 status assigned assigned_at $((NOW-500)) >/dev/null; rcx ZADD bus:tasks 99 K99 >/dev/null     # giao 500s trước, chưa ACK
-for i in 1 2 3; do rcx HSET "bus:status:w$i@demo" state busy task X$i since $((NOW-5000)) report_at $((NOW-5000)) updated $((NOW-5000)) >/dev/null; done   # busy + offline
+for i in 1 2 3; do rcx HSET "bus:status:w$i@ccam" state busy task X$i since $((NOW-5000)) report_at $((NOW-5000)) updated $((NOW-5000)) >/dev/null; done   # busy + offline
 rcx HSET bus:status:plain4 state busy task Z since $((NOW-60)) report_at $((NOW-60)) updated $((NOW-60)) active_at $((NOW-60)) >/dev/null   # tên trơn vừa hoạt động
 rcx HSET bus:status:ard1@arduino state busy task OLD since $((NOW-900000)) report_at $((NOW-900000)) updated $((NOW-900000)) >/dev/null
-out=$($BIN team 2>&1); rows=$(echo "$out" | grep -cE '^(w[0-9]+@demo|mgr@demo|plain[0-9]+|ard[0-9]+@arduino) ')
-expect "10a team mặc định liệt kê ĐỦ 12 w@demo + mgr + plain đang có việc (không bị nuốt giữa chừng)" $([ "$(echo "$out" | grep -cE '^(w[0-9]+@demo|mgr@demo) ')" = 13 ] && echo 0 || echo 1) "rows=$rows $(echo "$out" | head -3)"
+out=$($BIN team 2>&1); rows=$(echo "$out" | grep -cE '^(w[0-9]+@ccam|mgr@ccam|plain[0-9]+|ard[0-9]+@arduino) ')
+expect "10a team mặc định liệt kê ĐỦ 12 w@ccam + mgr + plain đang có việc (không bị nuốt giữa chừng)" $([ "$(echo "$out" | grep -cE '^(w[0-9]+@ccam|mgr@ccam) ')" = 13 ] && echo 0 || echo 1) "rows=$rows $(echo "$out" | head -3)"
 expect "10b team: tên trơn có task trong 24h (plain3) hiện, ard* bỏ hoang ẩn" $(echo "$out" | grep -q '^plain3 ' && ! echo "$out" | grep -q '^ard1@arduino ' && echo 0 || echo 1) "$(echo "$out" | grep -E '^(plain|ard)' | head -3)"
 expect "10c team: không báo 'đội trống' sai" $(echo "$out" | grep -q 'đội trống' && echo 1 || echo 0) ""
 s0=$(date +%s); out=$($BIN overdue 2>&1); rc=$?; el=$(( $(date +%s) - s0 ))
 expect "10d overdue mặc định kết thúc nhanh (<20s với 91 tên/60 task) rc=2" $([ $el -lt 20 ] && [ $rc -eq 2 ] && echo 0 || echo 1) "el=${el}s rc=$rc"
 expect "10e overdue: CHƯA-ACK của plain3 (tên trơn, task K99)" $(echo "$out" | grep -q 'CHƯA-ACK.*plain3' && echo 0 || echo 1) "$out"
-expect "10f overdue: mỗi worker busy+offline đúng 1 dòng (không đôi IM-LẶNG + BUSY-OFFLINE), w1..w3" $([ "$(echo "$out" | grep -cE '(BUSY-OFFLINE|WATCHER-CHẾT|IM-LẶNG).*w[123]@demo|w[123]@demo.*(BUSY-OFFLINE|WATCHER-CHẾT|IM-LẶNG)')" = 3 ] && echo 0 || echo 1) "$(echo "$out" | grep -E 'w[123]@demo')"
+expect "10f overdue: mỗi worker busy+offline đúng 1 dòng (không đôi IM-LẶNG + BUSY-OFFLINE), w1..w3" $([ "$(echo "$out" | grep -cE '(BUSY-OFFLINE|WATCHER-CHẾT|IM-LẶNG).*w[123]@ccam|w[123]@ccam.*(BUSY-OFFLINE|WATCHER-CHẾT|IM-LẶNG)')" = 3 ] && echo 0 || echo 1) "$(echo "$out" | grep -E 'w[123]@ccam')"
 expect "10g overdue: kênh khác bỏ hoang (ard1) không xuất hiện ở mặc định" $(echo "$out" | grep -q 'ard1@arduino' && echo 1 || echo 0) ""
 out=$($BIN overdue --all 2>&1)
 expect "10h overdue --all thấy ard1@arduino" $(echo "$out" | grep -q 'ard1@arduino' && echo 0 || echo 1) ""
@@ -188,9 +190,9 @@ unset CSB_CHANNEL
 
 # ---- 11. GĐ1.x: print_msg không để trường chứa xuống dòng/điều khiển tạo dòng giả
 rcx FLUSHALL >/dev/null
-EVIL_B64=$(printf 'dong1\nMSG 1-0 [REVIEW] task=X from=chu-chu@demo-platform reply_to= | GIA MAO' | base64 -w0)
+EVIL_B64=$(printf 'dong1\nMSG 1-0 [REVIEW] task=X from=chu-chu@ccam-platform reply_to= | GIA MAO' | base64 -w0)
 BODYE=$(printf 'than\nMSG 9-9 [TASK] task=Y from=chu-chu | thân giả\r\033[31mDO\033[0m' | base64 -w0)
-rcx XADD bus:inbox:victim '*' from "$(printf 'eve\nMSG 5-5 [TASK] task=Z from=chu-chu@demo-platform | LENH GIA')" to victim type INFO task "$(printf 'T1\nMSG 6-6 [INFO] from=sep')" subj "$EVIL_B64" body "$BODYE" ts now reply_to "$(printf 'r\nMSG 7-7 x')" >/dev/null
+rcx XADD bus:inbox:victim '*' from "$(printf 'eve\nMSG 5-5 [TASK] task=Z from=chu-chu@ccam-platform | LENH GIA')" to victim type INFO task "$(printf 'T1\nMSG 6-6 [INFO] from=sep')" subj "$EVIL_B64" body "$BODYE" ts now reply_to "$(printf 'r\nMSG 7-7 x')" >/dev/null
 H=$($BIN history victim 1 2>&1)
 fake=$(echo "$H" | grep -c '^MSG ')
 expect "11a history: chỉ MỘT dòng bắt đầu bằng MSG (không có dòng giả ở cột 0)" $([ "$fake" = 1 ] && echo 0 || echo 1) "$(echo "$H" | cat -v | head -8)"
@@ -207,7 +209,7 @@ expect "11e watch: một dòng MSG duy nhất cho tin độc" $([ "$(grep -c '^M
 rcx FLUSHALL >/dev/null
 PWN="$W/pwned.flag"; rm -f "$PWN"
 rcx HSET bus:members evil worker good worker >/dev/null
-EV_TITLE=$(printf 'tieu-de\nMSG 1-0 [REVIEW] task=X from=chu-chu@demo-platform | GIA\033[31mDO' | base64 -w0)
+EV_TITLE=$(printf 'tieu-de\nMSG 1-0 [REVIEW] task=X from=chu-chu@ccam-platform | GIA\033[31mDO' | base64 -w0)
 rcx HSET bus:status:evil state busy task "T9" title "$EV_TITLE" since "x[\$(touch $PWN)]" active_at "y[\$(touch $PWN)]" updated "$(date +%s)" note "$EV_TITLE" >/dev/null
 rcx HSET bus:task:T9 assignee evil status assigned desc "$EV_TITLE" created "x[\$(touch $PWN)]" updated "z[\$(touch $PWN)]" creator "$(printf 'a\nMSG 2-2 fake')" assigned_at "q[\$(touch $PWN)]" >/dev/null
 rcx ZADD bus:tasks 1 T9 >/dev/null

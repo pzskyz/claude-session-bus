@@ -7,7 +7,7 @@ Mỗi lần ghi tăng `version`. Chỉ thư viện chuẩn.
 CLI (qua `claude-session-bus ledger ...`):
   list [--status boss|team|done] [--json]   get ID   set ID --json FILE|-   update ID --json FILE|-
   answers   (mục chưa done có câu trả lời chưa xử lý)   import FILE   handled ID   (đánh dấu đã xử lý)
-  ask new --q TEXT | answer ID --file FILE|- | followup ID --q TEXT | close ID | unseen ID | list [--open] | get ID | overdue   (sếp hỏi — đội trả lời)
+  ask new --owner TÊN --q TEXT | answer ID --by TÊN | note ID --by TÊN | allow ID --names a,b | followup | close | unseen | list | get | overdue   (sếp hỏi — owner trả lời)
 """
 import json, os, re, sqlite3, sys, threading, time
 
@@ -72,7 +72,9 @@ def connect():
     db.execute("CREATE TABLE IF NOT EXISTS boss_asks(id TEXT PRIMARY KEY, n INTEGER NOT NULL, question TEXT NOT NULL, "
                "asked_at TEXT NOT NULL, asked_ts REAL NOT NULL DEFAULT 0, asked_via TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, "
                "answer TEXT, answered_at TEXT, answered_by TEXT, history TEXT NOT NULL DEFAULT '[]', "
-               "followups TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)")
+               "followups TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, "
+               "channel TEXT NOT NULL DEFAULT 'ccam-platform', allow TEXT NOT NULL DEFAULT '[]', notes TEXT NOT NULL DEFAULT '[]')")
+    _migrate_asks(db)
     for suffix in ("", "-wal", "-shm"):
         try:
             os.chmod(LEDGER_DB + suffix, 0o600)
@@ -81,9 +83,61 @@ def connect():
     return db
 
 
+# Mặc định cho dữ liệu cũ (trước BUS-ASK-ROUTING): mọi câu/mục thuộc chu-chu của kênh ccam-platform.
+DEFAULT_OWNER = "chu-chu@ccam-platform"
+DEFAULT_CHANNEL = "ccam-platform"
+# Cột thêm cho boss_asks (ADD COLUMN, hằng số mặc định nên bản đọc cũ vẫn chạy: nó chọn cột tường minh và bỏ qua cột thừa).
+_ASK_NEW_COLUMNS = (("channel", "TEXT NOT NULL DEFAULT 'ccam-platform'"), ("allow", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("notes", "TEXT NOT NULL DEFAULT '[]'"))
+
+
+def chan_of(name):
+    """Kênh của một tên phiên: phần sau '@'; tên trơn thuộc kênh 'default' (cùng quy ước client bash)."""
+    return name.split("@", 1)[1] if "@" in name else "default"
+
+
+def _migrate_asks(db):
+    """Nâng DB cũ: sao lưu một lần rồi thêm cột channel/allow/notes và đổi owner 'boss-web' (web cũ) thành chu-chu.
+
+    Chỉ chạy khi DB còn thiếu cột (DB mới đã tạo đủ cột). Sao lưu bằng API backup của SQLite (đúng cả khi đang có -wal),
+    file 0600 cạnh ledger.sqlite. ALTER nằm trong BEGIN IMMEDIATE và kiểm lại cột bên trong khóa, nên nhiều tiến trình
+    (web, watch, CLI) cùng mở lần đầu vẫn chỉ nâng một lần.
+    """
+    have = {r[1] for r in db.execute("PRAGMA table_info(boss_asks)")}
+    if all(c[0] in have for c in _ASK_NEW_COLUMNS):
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = f"{LEDGER_DB}.bak-{stamp}"
+    if not os.path.exists(backup):
+        old = os.umask(0o077)
+        try:
+            dst = sqlite3.connect(backup)
+            try:
+                db.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            os.umask(old)
+        os.chmod(backup, 0o600)
+    with _LOCK:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            have = {r[1] for r in db.execute("PRAGMA table_info(boss_asks)")}
+            for name, ddl in _ASK_NEW_COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE boss_asks ADD COLUMN {name} {ddl}")
+            db.execute("UPDATE boss_asks SET owner=? WHERE owner='boss-web'", (DEFAULT_OWNER,))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+
 def _row(r):
     data = json.loads(r[1])
     data["id"], data["version"], data["updated_at"] = r[0], r[2], r[3]
+    data.setdefault("channel", DEFAULT_CHANNEL)
+    data.setdefault("owner", DEFAULT_OWNER)
     return data
 
 
@@ -91,10 +145,12 @@ def valid_id(i):
     return isinstance(i, str) and 0 < len(i) <= 40 and all(c.isalnum() or c in "._-" for c in i)
 
 
-def list_items(db, status=None):
+def list_items(db, status=None, channel=None):
     out = [_row(r) for r in db.execute("SELECT id,data,version,updated_at FROM items")]
     if status:
         out = [x for x in out if x.get("status") == status]
+    if channel:
+        out = [x for x in out if x.get("channel") == channel]
     return sorted(out, key=lambda x: (x.get("n") if isinstance(x.get("n"), int) else 10**9, x["id"]))
 
 
@@ -214,14 +270,16 @@ ASK_ID_PREFIX = "a"
 
 def _ask_row(r):
     cols = ("id", "n", "question", "asked_at", "asked_ts", "asked_via", "owner", "status", "answer", "answered_at",
-            "answered_by", "history", "followups", "version", "updated_at")
+            "answered_by", "history", "followups", "version", "updated_at", "channel", "allow", "notes")
     out = dict(zip(cols, r))
     out["history"] = json.loads(out["history"] or "[]")
     out["followups"] = json.loads(out["followups"] or "[]")
+    out["allow"] = json.loads(out["allow"] or "[]")
+    out["notes"] = json.loads(out["notes"] or "[]")
     return out
 
 
-_ASK_SELECT = "SELECT id,n,question,asked_at,asked_ts,asked_via,owner,status,answer,answered_at,answered_by,history,followups,version,updated_at FROM boss_asks"
+_ASK_SELECT = "SELECT id,n,question,asked_at,asked_ts,asked_via,owner,status,answer,answered_at,answered_by,history,followups,version,updated_at,channel,allow,notes FROM boss_asks"
 
 
 def ask_get(db, ask_id):
@@ -229,10 +287,12 @@ def ask_get(db, ask_id):
     return _ask_row(r) if r else None
 
 
-def ask_list(db, open_only=False):
+def ask_list(db, open_only=False, channel=None):
     rows = [_ask_row(r) for r in db.execute(_ASK_SELECT + " ORDER BY n DESC")]
     if open_only:
         rows = [x for x in rows if x["status"] in ("open", "answered")]
+    if channel:
+        rows = [x for x in rows if x["channel"] == channel]
     return rows
 
 
@@ -243,31 +303,52 @@ def _ask_check_text(text, limit, what):
     return text
 
 
-def ask_new(db, question, via="chat", owner="manager"):
-    """Tạo câu hỏi sếp mới (status open). Trả về id dạng a01, a02…"""
+def _check_name(name, what):
+    if not (isinstance(name, str) and 0 < len(name) <= 80 and not _UNSAFE.search(name) and not any(c.isspace() for c in name)):
+        raise ValueError(f"{what} không hợp lệ (tên phiên, không khoảng trắng)")
+    return name
+
+
+def ask_new(db, question, via="chat", owner=None, allow=()):
+    """Tạo câu hỏi sếp mới (status open) giao cho `owner`. Trả về id dạng a01, a02…
+
+    `owner` bắt buộc: chỉ owner (hoặc người trong `allow`) được ghi câu trả lời; kênh của câu = kênh của owner.
+    Việc phân giải đích (--to/--channel/roster) do client bash và web làm; ở đây chỉ kiểm tên hợp lệ.
+    """
     question = _ask_check_text(question, MAX_QUESTION, "câu hỏi")
     if via not in ASK_VIA:
         raise ValueError(f"asked_via phải thuộc {ASK_VIA}")
-    if not (isinstance(owner, str) and 0 < len(owner) <= 80 and not _UNSAFE.search(owner) and not any(c.isspace() for c in owner)):
-        raise ValueError("owner không hợp lệ (tên phiên, không khoảng trắng)")
+    if not owner:
+        raise ValueError("thiếu đích: ask new --to TÊN | --channel KÊNH (câu hỏi phải có người trả lời)")
+    _check_name(owner, "owner")
+    allow = [_check_name(n, "allow") for n in allow]
+    channel = chan_of(owner)
 
     def run():
         n = db.execute("SELECT COALESCE(MAX(n),0)+1 FROM boss_asks").fetchone()[0]
         ask_id = f"{ASK_ID_PREFIX}{n:02d}"
-        db.execute("INSERT INTO boss_asks(id,n,question,asked_at,asked_ts,asked_via,owner,status,version,updated_at) "
-                   "VALUES(?,?,?,?,?,?,?, 'open', 1, ?)", (ask_id, n, question, now_text(), time.time(), via, owner, now_text()))
+        db.execute("INSERT INTO boss_asks(id,n,question,asked_at,asked_ts,asked_via,owner,status,version,updated_at,channel,allow) "
+                   "VALUES(?,?,?,?,?,?,?, 'open', 1, ?, ?, ?)",
+                   (ask_id, n, question, now_text(), time.time(), via, owner, now_text(), channel, json.dumps(allow)))
         return ask_id
     return _txn(db, run)
 
 
 def ask_answer(db, ask_id, text, by):
-    """Đội ghi/sửa câu trả lời. Bản cũ (nếu có) vào history. Trạng thái → answered (sếp sẽ thấy như mới)."""
+    """Owner (hoặc người trong allow) ghi/sửa câu trả lời. Bản cũ (nếu có) vào history. Trạng thái → answered.
+
+    `by` là tên phiên đã xác thực (client lấy từ hồ sơ phiên). Người khác bị từ chối bằng PermissionError; họ dùng ask_note.
+    """
     text = _ask_check_text(text, MAX_ANSWER, "câu trả lời")
+    _check_name(by, "by")
 
     def run():
         cur = ask_get(db, ask_id)
         if cur is None:
             raise KeyError(ask_id)
+        if by != cur["owner"] and by not in cur["allow"]:
+            raise PermissionError(f"{ask_id} giao cho {cur['owner']}: chỉ người đó (hoặc người được sếp thêm --allow) trả lời; "
+                                  f"{by} góp ý bằng: ask note {ask_id}")
         if cur["status"] == "closed":
             raise ValueError("câu hỏi đã đóng, mở câu hỏi mới để hỏi tiếp")
         if cur["followups"] and "answer" not in cur["followups"][-1]:
@@ -282,6 +363,37 @@ def ask_answer(db, ask_id, text, by):
         db.execute("UPDATE boss_asks SET answer=?, answered_at=?, answered_by=?, history=?, status='answered', "
                    "version=?, updated_at=? WHERE id=?",
                    (text, now_text(), by, json.dumps(history, ensure_ascii=False), cur["version"] + 1, now_text(), ask_id))
+    _txn(db, run)
+    return ask_get(db, ask_id)
+
+
+def ask_note(db, ask_id, text, by):
+    """Người không phải owner góp ý: ghi vào notes {by,at,text}; KHÔNG đổi trạng thái hay câu trả lời."""
+    text = _ask_check_text(text, MAX_ANSWER, "góp ý")
+    _check_name(by, "by")
+
+    def run():
+        cur = ask_get(db, ask_id)
+        if cur is None:
+            raise KeyError(ask_id)
+        notes = cur["notes"] + [{"by": by, "at": now_text(), "text": text}]
+        db.execute("UPDATE boss_asks SET notes=?, version=?, updated_at=? WHERE id=?",
+                   (json.dumps(notes, ensure_ascii=False), cur["version"] + 1, now_text(), ask_id))
+    _txn(db, run)
+    return ask_get(db, ask_id)
+
+
+def ask_allow(db, ask_id, names):
+    """Thêm người được trả lời (ngoài owner). Gọi qua CLI chỉ khi CSB_BOSS=1 (quyết định của sếp)."""
+    names = [_check_name(n, "allow") for n in names]
+
+    def run():
+        cur = ask_get(db, ask_id)
+        if cur is None:
+            raise KeyError(ask_id)
+        merged = cur["allow"] + [n for n in names if n not in cur["allow"]]
+        db.execute("UPDATE boss_asks SET allow=?, version=?, updated_at=? WHERE id=?",
+                   (json.dumps(merged), cur["version"] + 1, now_text(), ask_id))
     _txn(db, run)
     return ask_get(db, ask_id)
 
@@ -336,10 +448,19 @@ def ask_unseen(db, ask_id):
     return ask_get(db, ask_id)
 
 
-def ask_overdue(db, minutes=15):
-    """Câu sếp hỏi còn open quá `minutes` phút chưa có câu trả lời (để watch của manager nhắc)."""
+def ask_overdue(db, minutes=15, me=None, chan=None, live=None):
+    """Câu sếp hỏi còn open quá `minutes` phút chưa có câu trả lời.
+
+    Không có `me`: mọi câu (xem tay). Có `me` (watch của phiên đó): chỉ câu có owner = me; thêm câu của kênh `chan` mà owner
+    KHÔNG nằm trong `live` (tập tên watcher đang sống) khi `chan` được truyền (chỉ manager kênh truyền), để câu gửi người
+    offline không mồ côi mãi. Đích danh người offline vẫn là owner: họ nhận khi vào lại.
+    """
     cutoff = time.time() - minutes * 60
-    return [x for x in ask_list(db) if x["status"] == "open" and x["asked_ts"] < cutoff]
+    out = [x for x in ask_list(db) if x["status"] == "open" and x["asked_ts"] < cutoff]
+    if me is None:
+        return out
+    live = live or set()
+    return [x for x in out if x["owner"] == me or (chan is not None and x["channel"] == chan and x["owner"] not in live)]
 
 
 def _read_text(arg):
@@ -385,12 +506,21 @@ def cli(argv):
             args = rest[1:]
             opt = lambda name, default=None: args[args.index(name) + 1] if name in args else default
             if sub == "new":
-                ask_id = ask_new(db, opt("--q") or sys.stdin.read(), opt("--via", "chat"), opt("--owner", "manager"))
+                allow = [n for n in (opt("--allow") or "").split(",") if n]
+                ask_id = ask_new(db, opt("--q") or sys.stdin.read(), opt("--via", "chat"), opt("--owner"), allow)
                 print(ask_id)
             elif sub == "answer":
                 text = _read_text(opt("--file", "-"))
-                x = ask_answer(db, args[0], text, opt("--by", "team"))
+                x = ask_answer(db, args[0], text, opt("--by"))
                 print(f"đã ghi {x['id']} (lần {len(x['history']) + 1}, v{x['version']})")
+            elif sub == "note":
+                x = ask_note(db, args[0], _read_text(opt("--file", "-")), opt("--by"))
+                print(f"đã ghi góp ý {x['id']} ({len(x['notes'])} góp ý, trạng thái giữ {x['status']})")
+            elif sub == "allow":
+                if os.environ.get("CSB_BOSS") != "1":
+                    print("lỗi: ask allow chỉ do sếp quyết định (cần CSB_BOSS=1)", file=sys.stderr); return 1
+                x = ask_allow(db, args[0], [n for n in (opt("--names") or "").split(",") if n])
+                print(f"{x['id']} owner={x['owner']} allow={','.join(x['allow']) or '-'}")
             elif sub == "followup":
                 ask_followup(db, args[0], opt("--q") or sys.stdin.read()); print("đã ghi câu hỏi tiếp", args[0])
             elif sub == "unseen":
@@ -398,23 +528,29 @@ def cli(argv):
             elif sub == "close":
                 ask_mark(db, args[0], "closed"); print("đã đóng", args[0])
             elif sub == "list":
-                for x in ask_list(db, "--open" in args):
-                    print(f"{one_line(x['id'])}\t{one_line(x['status'])}\t{one_line(x['asked_at'])}\t{one_line(x['question'])[:100]}")
+                for x in ask_list(db, "--open" in args, opt("--channel")):
+                    print(f"{one_line(x['id'])}\t{one_line(x['status'])}\t{one_line(x['asked_at'])}\t{one_line(x['owner'])}\t{one_line(x['question'])[:100]}")
             elif sub == "get":
                 x = ask_get(db, args[0])
                 if not x:
                     print("không có câu", args[0], file=sys.stderr); return 1
                 print(safe_json(x))
             elif sub == "overdue":
-                for x in ask_overdue(db):
-                    print(f"NHẮC: {one_line(x['id'])} chưa có trả lời: {one_line(x['question'])[:120]}")
+                if "--list-owners" in args:   # cho client kiểm sống: owner khác của câu quá hạn trong kênh --chan
+                    chan = opt("--chan")
+                    for o in sorted({x["owner"] for x in ask_overdue(db) if x["channel"] == chan and x["owner"] != opt("--me")}):
+                        print(one_line(o))
+                    return 0
+                live = {n for n in (opt("--live") or "").split(",") if n}
+                for x in ask_overdue(db, me=opt("--me"), chan=opt("--chan"), live=live):
+                    print(f"NHẮC: {one_line(x['id'])} (hỏi {one_line(x['owner'])}) chưa có trả lời: {one_line(x['question'])[:120]}")
             else:
-                print("ask: new --q TEXT | answer ID --file FILE|- | followup ID --q TEXT | close ID | unseen ID | list [--open] | get ID | overdue"); return 1
+                print("ask: new --owner TÊN --q TEXT [--allow a,b] | answer ID --by TÊN --file FILE|- | note ID --by TÊN --file FILE|- | allow ID --names a,b (CSB_BOSS=1) | followup ID --q TEXT | close ID | unseen ID | list [--open] [--channel K] | get ID | overdue [--me T --chan K --live a,b]"); return 1
         elif cmd == "import":
             print("đã nhập", import_file(db, rest[0]), "mục")
         else:
             print(__doc__); return 1 if cmd != "help" else 0
-    except (IndexError, ValueError, KeyError, json.JSONDecodeError, OSError) as ex:
+    except (IndexError, ValueError, KeyError, PermissionError, json.JSONDecodeError, OSError) as ex:
         print(f"lỗi: {type(ex).__name__}: {ex}", file=sys.stderr); return 1
     return 0
 

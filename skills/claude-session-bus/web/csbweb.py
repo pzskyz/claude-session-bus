@@ -406,6 +406,8 @@ APP_JS = r"""(function () {
     } else { dash(td); }
     cell(tr, 'hide-m').textContent = d.watcher;
     cell(tr, 'hide-m').textContent = d.unread;
+    td = cell(tr); b = document.createElement('a'); b.className = 'askbtn'; b.setAttribute('data-to', d.name);
+    b.href = '/asks?to=' + encodeURIComponent(d.name); b.textContent = 'Hỏi'; td.appendChild(b);
     return tr;
   }
   function render(data) {
@@ -460,6 +462,20 @@ APP_JS = r"""(function () {
       form.elements.sort.value = q.get('sort') || 'late'; form.elements.dir.value = q.get('dir') || 'desc';
       load(urlNow());
     });
+  }
+  // Nút "Hỏi" ở mỗi hàng của /team: mở hộp thoại gửi câu hỏi tới đúng người đó (không JS: liên kết /asks?to=TÊN).
+  var askdlg = document.getElementById('askdlg');
+  if (root && askdlg && askdlg.showModal) {
+    root.addEventListener('click', function (ev) {
+      var a = ev.target.closest ? ev.target.closest('a.askbtn') : null;
+      if (!a) { return; }
+      ev.preventDefault();
+      askdlg.querySelector('input[name=owner]').value = a.getAttribute('data-to');
+      askdlg.querySelector('#askto').textContent = a.getAttribute('data-to');
+      askdlg.showModal();
+    });
+    var askcancel = askdlg.querySelector('button.askcancel');
+    if (askcancel) { askcancel.addEventListener('click', function () { askdlg.close(); }); }
   }
   setInterval(tickAll, 1000);
   tasksInit();
@@ -770,10 +786,11 @@ def team_row_html(d, now):
     return (f"<tr><td><b>{e(d['name'])}</b></td><td class=hide-m>{e(d['role'])}</td><td><span class='pill {d['cls']}'>{e(d['label'])}</span>{flag}</td>"
             f"<td>{work}<div class=mut>{e(d['title'])}</div></td>"
             f"<td><span class='lastmsg{lastcls}'>{last}</span></td><td class=hide-m>{e(d['watcher'])}</td>"
-            f"<td class=hide-m>{e(d['unread'])}</td></tr>")
+            f"<td class=hide-m>{e(d['unread'])}</td>"
+            f"<td><a class=askbtn data-to='{e(d['name'])}' href='/asks?to={urllib.parse.quote(d['name'])}'>Hỏi</a></td></tr>")
 
 
-def team_page(r, db, ch, show_all=False):
+def team_page(r, db, ch, show_all=False, csrf=""):
     d = team_data(r, db, ch, show_all)
     now = d["now"]
     rows = "".join(team_row_html(x, now) for x in d["rows"])
@@ -782,11 +799,14 @@ def team_page(r, db, ch, show_all=False):
     chq = f"?ch={urllib.parse.quote(ch)}" if ch != "all" else ""
     allchq = f"?all=1&ch={urllib.parse.quote(ch)}" if ch != "all" else "?all=1"
     tog = (f'<a class="chip on" href="/team{chq}">chỉ watcher sống</a>' if show_all else f'<a class=chip href="/team{allchq}">hiện tất cả</a>')
-    empty = "" if rows else "<tr><td colspan=7 class=mut>không có phiên nào phù hợp</td></tr>"
+    empty = "" if rows else "<tr><td colspan=8 class=mut>không có phiên nào phù hợp</td></tr>"
     return (f"<div id=team data-ch='{e(ch)}' data-all='{1 if show_all else 0}'><h2>Đội <small class=mut>{len(d['rows'])} phiên {'(tất cả)' if show_all else 'đang sống'} · kênh: {e(ch)}"
             f" · <span id=live class=mut>cập nhật tự động</span></small></h2>"
             f"<div class=bar>{sel} <span class=mut>|</span> {tog}</div><div class=tbl><table><thead><tr><th>Tên<th class=hide-m>Vai<th>Trạng thái"
-            f"<th>Việc đang mở (suy từ tin)<th>Tin cuối<th class=hide-m>Watcher<th class=hide-m>Chưa đọc</tr></thead><tbody id=rows>{rows}{empty}</tbody></table></div></div>", d["late"])
+            f"<th>Việc đang mở (suy từ tin)<th>Tin cuối<th class=hide-m>Watcher<th class=hide-m>Chưa đọc<th>Hỏi</tr></thead><tbody id=rows>{rows}{empty}</tbody></table></div>"
+            f"<dialog id=askdlg><form method=post action=/asks/new><input type=hidden name=csrf value='{e(csrf)}'><input type=hidden name=owner value=''>"
+            f"<p>Hỏi <b id=askto></b></p><textarea name=question rows=4 maxlength={ledger.MAX_QUESTION} placeholder='Sếp hỏi gì…' required></textarea>"
+            f"<p><button>Gửi</button> <button type=button class=askcancel>Hủy</button></p></form></dialog></div>", d["late"])
 
 
 def _roles_from(r):
@@ -906,10 +926,14 @@ def _para(v):
     return f"<div class=pw>{e(v)}</div>" if v not in (None, "") else "<span class=mut>—</span>"
 
 
-def ledger_page(db_led, csrf, ok=""):
+def ledger_page(db_led, csrf, ok="", ch=""):
     groups = (("boss", "Chờ sếp trả lời"), ("team", "Đội đang bàn"), ("done", "Đã chốt"))
-    items = ledger.list_items(db_led)
+    all_items = ledger.list_items(db_led)
+    items = [x for x in all_items if not ch or x["channel"] == ch]
     body = ["<h2>Sổ việc</h2>"]
+    chans = sorted({x["channel"] for x in all_items})
+    if len(chans) > 1 or ch:
+        body.append("<div class=bar>" + " ".join(f"<a class='chip{' on' if c == ch else ''}' href='/ledger{'?ch=' + urllib.parse.quote(c) if c != ch else ''}'>{e(c)}</a>" for c in chans) + "</div>")
     if ok:
         body.append(f"<p class=live>Đã ghi câu trả lời cho {e(ok)} và báo manager.</p>")
     for st, label in groups:
@@ -920,7 +944,7 @@ def ledger_page(db_led, csrf, ok=""):
             flag = ""
             if x.get("answer") and st != "done":
                 flag = " <b class=warn>[đã trả lời" + ("" if x.get("answer_handled") else ", manager chưa xử lý") + "]</b>"
-            parts = [f"<details id='{e(iid)}'><summary><b>#{e(x.get('n', ''))}</b> {e(x.get('title', ''))}{flag} <span class=mut>{e(x.get('asked', ''))} · v{e(x['version'])}</span></summary>"]
+            parts = [f"<details id='{e(iid)}'><summary><b>#{e(x.get('n', ''))}</b> {e(x.get('title', ''))}{flag} <span class=mut>{e(x.get('asked', ''))} · v{e(x['version'])} · {e(x['owner'])} · kênh {e(x['channel'])}</span></summary>"]
             for key, lab in (("problem", "Vấn đề"), ("options", "Phương án"), ("suggest", "Gợi ý của manager"), ("progress", "Tiến độ (team)")):
                 parts.append(f"<h4>{lab}</h4>{_para(x.get(key))}")
             if x.get("answer"):
@@ -941,9 +965,26 @@ def ledger_page(db_led, csrf, ok=""):
 ASK_LABEL = {"open": "Chưa trả lời", "answered": "Đã trả lời", "seen": "Sếp đã xem", "closed": "Đã đóng"}
 
 
-def notify_bus(mtype, subj, body):
-    """Gửi một tin bus từ trang web (QUESTION/INFO) tới manager kênh; chạy nền, lỗi chỉ log chung."""
-    to = os.environ.get("CSB_LEDGER_NOTIFY", "manager")
+def roster_choices(r):
+    """Người có thể được hỏi: [{name, role, chan, live}] từ roster bus:members cộng watcher đang sống, theo kênh rồi tên."""
+    members = r.hgetall("bus:members")
+    watching = {k[len("bus:watch:"):] for k in r.scan("bus:watch:*")}
+    chan = lambda n: n.split("@", 1)[1] if "@" in n else "default"
+    return [{"name": n, "role": members.get(n) or "?", "chan": chan(n), "live": n in watching}
+            for n in sorted(set(members) | watching, key=lambda n: (chan(n), n))]
+
+
+OFFLINE_NOTE = "offline — sẽ nhận khi vào lại"
+
+
+def owner_state(choices, name):
+    """Chữ trạng thái của người được hỏi: 'live' hoặc OFFLINE_NOTE (tin xếp hàng trên bus, câu open)."""
+    return "live" if any(c["name"] == name and c["live"] for c in choices) else OFFLINE_NOTE
+
+
+def notify_bus(mtype, subj, body, to=None):
+    """Gửi một tin bus từ trang web (QUESTION/INFO) tới `to` (mặc định CSB_LEDGER_NOTIFY); chạy nền, lỗi chỉ log chung."""
+    to = to or os.environ.get("CSB_LEDGER_NOTIFY", "manager")
     binp = os.environ.get("CSB_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "claude-session-bus")
 
     def run():
@@ -958,32 +999,48 @@ def notify_bus(mtype, subj, body):
     threading.Thread(target=run, daemon=True).start()
 
 
-def asks_list_page(db_led, csrf, ok=""):
-    rows = ledger.ask_list(db_led)
-    parts = ["<h2>Sếp hỏi — đội trả lời</h2>"]
+def asks_list_page(db_led, csrf, ok="", choices=(), to="", ch=""):
+    rows = ledger.ask_list(db_led, channel=ch or None)
+    parts = ["<h2>Sếp hỏi — người được hỏi trả lời</h2>"]
     if ok:
         parts.append(f"<p class=live>Đã ghi: {e(ok)}</p>")
+    # Ô chọn người được hỏi: nhóm theo kênh, mỗi dòng "tên — vai — live/offline". KHÔNG chọn sẵn (trừ ?to=): thiếu đích ⇒ máy chủ từ chối.
+    groups, opts = {}, []
+    for c in choices:
+        groups.setdefault(c["chan"], []).append(c)
+    for chan_name, members in groups.items():
+        inner = "".join(f"<option value='{e(c['name'])}'{' selected' if c['name'] == to else ''}>{e(c['name'])} — {e(c['role'])} — "
+                        f"{'live' if c['live'] else e(OFFLINE_NOTE)}</option>" for c in members)
+        opts.append(f"<optgroup label='kênh {e(chan_name)}'>{inner}</optgroup>")
     parts.append(f"<form method=post action=/asks/new><input type=hidden name=csrf value='{e(csrf)}'>"
+                 f"<p><label>Hỏi ai: <select name=owner required><option value=''>— chọn người được hỏi —</option>{''.join(opts)}</select></label></p>"
                  f"<textarea name=question rows=3 maxlength={ledger.MAX_QUESTION} placeholder='Sếp hỏi gì…' required></textarea>"
                  f"<button>Hỏi mới</button></form>")
+    chans = sorted({x["channel"] for x in ledger.ask_list(db_led)})
+    if chans:
+        parts.append("<div class=bar>" + " ".join(f"<a class='chip{' on' if c == ch else ''}' href='/asks{'?ch=' + urllib.parse.quote(c) if c != ch else ''}'>{e(c)}</a>" for c in chans) + "</div>")
     if not rows:
         parts.append("<p class=mut>Chưa có câu hỏi nào.</p>")
     for x in rows:
         flag = f" <b class=warn>[{e(ASK_LABEL[x['status']])}]</b>" if x["status"] in ("open", "answered") else f" <span class=mut>[{e(ASK_LABEL[x['status']])}]</span>"
         parts.append(f"<p><a href='/asks/{e(x['id'])}'><b>#{x['n']}</b> {e(x['question'][:160])}</a>{flag} "
-                     f"<span class=mut>{e(x['asked_at'])} · {e(x['asked_via'])}</span></p>")
+                     f"<span class=mut>{e(x['asked_at'])} · {e(x['asked_via'])} · hỏi {e(x['owner'])} · kênh {e(x['channel'])}</span></p>")
     return "".join(parts)
 
 
-def ask_detail_page(x, csrf):
+def ask_detail_page(x, csrf, state=""):
+    allow = f" · được thêm: {e(', '.join(x['allow']))}" if x["allow"] else ""
     parts = [f"<h2>Câu {e(x['id'])}: {e(x['question'][:120])}</h2>",
              f"<p class=mut>Hỏi {e(x['asked_at'])} qua {e(x['asked_via'])} · trạng thái: {e(ASK_LABEL[x['status']])} · v{x['version']}</p>",
+             f"<p>Hỏi <b>{e(x['owner'])}</b> <span class=mut>(kênh {e(x['channel'])}{' · ' + e(state) if state else ''}{allow})</span></p>",
              f"<h3>Câu hỏi</h3>{_para(x['question'])}"]
     parts.append("<h3>Câu trả lời của đội</h3>" + (
         f"<p class=mut>{e(x.get('answered_at') or '')} · {e(x.get('answered_by') or '')}</p>{_para(x['answer'])}" if x["answer"]
         else "<p class=mut>Chưa có câu trả lời.</p>"))
     for h in reversed(x["history"]):
         parts.append(f"<details><summary class=mut>Bản trước · {e(h.get('at', ''))} · {e(h.get('by', ''))}</summary>{_para(h.get('answer'))}</details>")
+    for n_ in x["notes"]:
+        parts.append(f"<details><summary class=mut>Góp ý của {e(n_.get('by', ''))} · {e(n_.get('at', ''))} (không phải câu trả lời)</summary>{_para(n_.get('text'))}</details>")
     for f_ in x["followups"]:
         parts.append(f"<h4>Sếp hỏi tiếp <span class=mut>{e(f_.get('at', ''))}</span></h4>{_para(f_.get('text'))}")
         if f_.get("answer"):
@@ -1378,13 +1435,21 @@ class App(http.server.BaseHTTPRequestHandler):
         text = (form.get("question") or [""])[0]
         try:
             if path == "/asks/new":
-                ask_id = ledger.ask_new(db_led, text, "web", "boss-web")
-                notify_bus("QUESTION", f"[QUESTION] Sếp hỏi {ask_id} (qua web)", f"id={ask_id}. Trả lời: claude-session-bus ask answer {ask_id} --file -")
+                owner = (form.get("owner") or [""])[0].strip()
+                choices = roster_choices(self.r)
+                if not owner:
+                    raise ValueError("chọn người được hỏi (hỏi ai thì người ấy trả lời)")
+                if owner not in {c["name"] for c in choices}:
+                    raise ValueError("người được hỏi không có trong roster bus")
+                ask_id = ledger.ask_new(db_led, text, "web", owner)
+                notify_bus("QUESTION", f"[QUESTION] Sếp hỏi {ask_id} (qua web)", f"id={ask_id}. Câu hỏi giao cho {owner}: chỉ {owner} trả lời. "
+                           f"Trả lời: claude-session-bus ask answer {ask_id} --file -", to=owner)
                 return self._redirect(f"/asks/{ask_id}")
             ask_id = (form.get("id") or [""])[0]
             if path == "/asks/followup":
-                ledger.ask_followup(db_led, ask_id, text)
-                notify_bus("QUESTION", f"[QUESTION] Sếp hỏi tiếp {ask_id}", f"id={ask_id}. Trả lời: claude-session-bus ask answer {ask_id} --file -")
+                cur = ledger.ask_followup(db_led, ask_id, text)
+                notify_bus("QUESTION", f"[QUESTION] Sếp hỏi tiếp {ask_id}", f"id={ask_id}. Trả lời: claude-session-bus ask answer {ask_id} --file -",
+                           to=cur["owner"] if cur else None)
             else:
                 ledger.ask_mark(db_led, ask_id, "closed")
         except KeyError:
@@ -1436,7 +1501,7 @@ class App(http.server.BaseHTTPRequestHandler):
                 return self._send(200, json.dumps(d, ensure_ascii=True).encode(), "application/json")
             refresh, late, script = False, 0, False
             if u.path in ("/", "/team"):
-                (body, late), act = team_page(self.r, self.db, (q.get("ch") or ["all"])[0][:40], (q.get("all") or [""])[0] == "1"), "/team"
+                (body, late), act = team_page(self.r, self.db, (q.get("ch") or ["all"])[0][:40], (q.get("all") or [""])[0] == "1", self._csrf()), "/team"
                 refresh = True
             elif u.path == "/tasks":
                 body, act = tasks_page(self.r, self.db, q), "/tasks"; script = True
@@ -1447,13 +1512,14 @@ class App(http.server.BaseHTTPRequestHandler):
             elif u.path == "/log":
                 body, act = log_page(self.r, (q.get("actor") or [""])[0][:60], (q.get("event") or [""])[0][:40]), "/log"
             elif u.path == "/ledger":
-                body, act = ledger_page(ledger.connect(), self._csrf(), (q.get("ok") or [""])[0][:40]), "/ledger"
+                body, act = ledger_page(ledger.connect(), self._csrf(), (q.get("ok") or [""])[0][:40], (q.get("ch") or [""])[0][:80]), "/ledger"
             elif u.path == "/scores":
                 body, act = scores_page(self.r, self.db), "/scores"
             elif u.path.startswith("/worker/"):
                 body, act = worker_page(self.r, self.db, urllib.parse.unquote(u.path[len("/worker/"):])[:80]), "/scores"
             elif u.path == "/asks":
-                body, act = asks_list_page(ledger.connect(), self._csrf(), (q.get("ok") or [""])[0][:40]), "/asks"
+                body, act = asks_list_page(ledger.connect(), self._csrf(), (q.get("ok") or [""])[0][:40], roster_choices(self.r),
+                                           (q.get("to") or [""])[0][:80], (q.get("ch") or [""])[0][:80]), "/asks"
             elif u.path.startswith("/asks/"):
                 ask_id = urllib.parse.unquote(u.path[len("/asks/"):])
                 led = ledger.connect()
@@ -1462,7 +1528,7 @@ class App(http.server.BaseHTTPRequestHandler):
                     return self._send(404, page("Không thấy", "<p>không có câu này</p>"))
                 if x["status"] == "answered":
                     x = ledger.ask_mark(led, ask_id, "seen")   # sếp mở mục ⇒ seen
-                body, act = ask_detail_page(x, self._csrf()), "/asks"
+                body, act = ask_detail_page(x, self._csrf(), owner_state(roster_choices(self.r), x["owner"])), "/asks"
             elif u.path == "/quota":
                 body, act = quota_page(), "/quota"
             elif u.path == "/search":

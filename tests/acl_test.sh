@@ -19,7 +19,7 @@ A ACL SETUSER web-ro on '>ropw' '+@read' '+xinfo' '-@dangerous' '~bus:*' '~boss:
 A ACL SAVE >/dev/null
 # 2. đo lệnh client dùng dưới team (-@dangerous): chạy bộ client thật
 printf 'BUS_PASS=teampw\nBUS_USER=team\nBUS_CONTAINER=%s\n' "$CT" > "$W/env.team"
-export BUS_ENV=$W/env.team
+export BUS_ENV=$W/env.team CSB_LEDGER_DIR=$W/ledger   # watch → nag_check → ask overdue: không được chạm sổ thật (sự cố 03/12 17:04)
 cd "$W" && git init -q && export CLAUDE_CODE_SESSION_ID=acl-test
 out=$($BIN doctor 2>&1); chk "1a doctor chạy dưới user team (-@dangerous)" $(echo "$out" | grep -q 'OK  doctor' && echo 0 || echo 1) "$out"
 $BIN profile save alice worker --channel default >/dev/null 2>&1

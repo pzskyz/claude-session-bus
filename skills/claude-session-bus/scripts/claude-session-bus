@@ -2,7 +2,7 @@
 # claude-session-bus v2 — liên lạc liên phiên Claude qua Redis Streams.
 # Dùng: claude-session-bus help
 set -uo pipefail
-CSB_VERSION=2.9.0
+CSB_VERSION=2.9.1
 ENV_FILE="${BUS_ENV:-$HOME/.config/claude-session-bus/env}"
 [ -r "$ENV_FILE" ] || { echo "Thiếu $ENV_FILE — chạy scripts/install.sh trước" >&2; exit 2; }
 # shellcheck disable=SC1090
@@ -247,11 +247,13 @@ nag_check() { # nag_check NAME   (dùng mảng NAGT khai báo trong cmd_watch)
       echo "NHẮC [luật báo cáo] đang busy${b[3]:+ task ${b[3]}} mà $(human_age $((t-last))) chưa báo (luật STATUS ≤$((STATUS_SEC/60))p). Gửi: claude-session-bus send -t STATUS -k ${b[3]:-<ID>} <MANAGER> $me \"[STATUS] ...\"  (xong → REVIEW-REQ kèm SHA; kẹt → BLOCKED)"
     fi
   fi
-  # Sếp hỏi chưa có trả lời (BOSS-ANSWERS): chỉ manager nhận nhắc; ledger.py in dòng NHẮC cho câu open quá 15 phút.
+  # Sếp hỏi chưa có trả lời (BOSS-ANSWERS + BUS-ASK-ROUTING): chỉ câu open quá 15 phút có owner = mình; manager kênh thêm câu của
+  # kênh mình mà owner không live (khỏi mồ côi). Không còn "mọi manager nhận mọi câu".
   local role; role=$(rc HGET bus:members "$me" </dev/null 2>/dev/null)
-  if [ "$role" = manager ]; then
+  if [ -n "$role" ]; then
     local lp; lp="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py"
-    [ -f "$lp" ] && timeout 10 python3 -I "$lp" ask overdue 2>/dev/null | head -5
+    local chan_arg=(); [ "$role" = manager ] && chan_arg=(--chan "$(chan_of "$me")")
+    [ -f "$lp" ] && CSB_NAME=$me timeout 10 bash "${BASH_SOURCE[0]}" ask overdue --me "$me" "${chan_arg[@]}" 2>/dev/null | head -5
   fi
 }
 
@@ -592,6 +594,92 @@ cmd_team() {
   [ -n "$dups" ] && echo "CẢNH BÁO tên trùng gốc (có thể là CÙNG MỘT người bị tách thực thể @channel):$dups"
   [ -n "$unk" ] && echo "KHÁC:$unk"
   return 0
+}
+
+# ───────────── ask: câu sếp hỏi — đích bắt buộc, owner trả lời (BUS-ASK-ROUTING-1203) ─────────────
+# Chính sách nằm ở đây (có Redis + hồ sơ phiên); web/ledger.py chỉ lưu và kiểm owner/allow.
+ledger_py() { printf '%s' "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py"; }
+# ask_is_live NAME — watcher đang sống (cùng phán quyết với send/team).
+ask_is_live() { local o; o=$(rc GET "bus:watch:$1" </dev/null 2>/dev/null); [ -n "$o" ] && [ "$(watcher_verdict "$1" "$o")" = live ]; }
+# ask_in_roster NAME — có trong roster bus:members hoặc từng khai trạng thái.
+ask_in_roster() { [ "$(rc HEXISTS bus:members "$1" </dev/null 2>/dev/null)" = 1 ] || [ "$(rc EXISTS "bus:status:$1" </dev/null 2>/dev/null)" = 1 ]; }
+# ask_pick_manager CHANNEL|"" — in tên manager live duy nhất của kênh (hoặc của cả bus nếu rỗng); rc≠0 + giải thích ở stderr.
+ask_pick_manager() {
+  local -a live=() all=()
+  local ch=$1 n scope
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    [ "$(rc HGET bus:members "$n" </dev/null)" = manager ] || continue
+    [ -z "$ch" ] || [ "$(chan_of "$n")" = "$ch" ] || continue
+    all+=("$n"); ask_is_live "$n" && live+=("$n")
+  done < <(rc HKEYS bus:members </dev/null)
+  scope=${ch:+kênh $ch}; scope=${scope:-toàn bus}
+  if [ "${#live[@]}" = 1 ]; then printf '%s\n' "${live[0]}"; return 0; fi
+  if [ "${#live[@]}" = 0 ]; then
+    echo "không có manager live ở $scope — không đoán. Chọn đích danh: ask new --to <tên>${all[*]:+  (manager đã biết: ${all[*]})}" >&2
+  else
+    echo "$scope có ${#live[@]} manager live (${live[*]}) — chọn đích danh: ask new --to <tên>" >&2
+  fi
+  return 1
+}
+cmd_ask() {
+  local lp; lp=$(ledger_py); local sub=${1:-}; [ $# -gt 0 ] && shift
+  local -a pass=(); local to="" ch="" by="" other="" me
+  case $sub in
+    new)
+      while [ $# -gt 0 ]; do case $1 in
+        --to|--owner) to=${2:-}; shift 2 ;;
+        --channel) ch=${2:-}; shift 2 ;;
+        *) pass+=("$1"); shift ;;
+      esac; done
+      local owner note
+      case $to in @manager:*) ch=${to#@manager:}; to="" ;; esac
+      if [ -n "$to" ]; then
+        ask_in_roster "$to" || { echo "lỗi: '$to' không có trong roster bus (tên phiên đúng: claude-session-bus team)" >&2; return 1; }
+        owner=$to
+        if ask_is_live "$owner"; then note="live"; else note="offline — sẽ nhận khi vào lại (câu open, tin xếp hàng trên bus)"; fi
+      else
+        owner=$(ask_pick_manager "$ch") || return 1; note="live (manager ${ch:+kênh $ch}${ch:-duy nhất của bus})"
+      fi
+      local id; id=$(python3 -I "$lp" ask new --owner "$owner" "${pass[@]}") || return 1
+      printf '%s\n' "$id"; echo "→ giao cho $owner: $note" >&2
+      # Báo bus tới owner (xếp hàng nếu offline) khi phiên có hồ sơ; không có hồ sơ thì chỉ in nhắc — câu vẫn nằm ở sổ và watch của owner nhắc sau 15'.
+      local asker=${CSB_NAME:-$(cur_profile_name)}
+      if [ -n "$asker" ]; then
+        printf 'id=%s. Câu hỏi giao cho %s: chỉ người đó trả lời. Trả lời: claude-session-bus ask answer %s --file -\n' "$id" "$owner" "$id" |
+          CSB_SEND_QUIET=1 CSB_NAME=$asker bash "${BASH_SOURCE[0]}" send -t QUESTION -k BOSS-ASK --exact "$owner" "$asker" "[QUESTION] Hỏi $id" >/dev/null 2>&1 ||
+          echo "cảnh báo: không gửi được tin bus tới $owner (câu vẫn ở sổ; báo riêng nếu gấp)" >&2
+      else
+        echo "chưa có hồ sơ phiên nên không gửi tin bus; owner thấy câu qua ask overdue/watch sau 15 phút" >&2
+      fi ;;
+    answer|note)
+      while [ $# -gt 0 ]; do case $1 in
+        --by) by=${2:-}; shift 2 ;;
+        --as-other) other=${2:-}; shift 2 ;;
+        *) pass+=("$1"); shift ;;
+      esac; done
+      me=${CSB_NAME:-$(cur_profile_name)}
+      if [ -n "$other" ]; then
+        [ -n "$by" ] || { echo "lỗi: --as-other cần --by TÊN" >&2; return 1; }
+        log_event "$(actor </dev/null)" ask-as-other "$sub" "by=$by lý do=$other" </dev/null
+      else
+        [ -n "$me" ] || { echo "lỗi: chưa có hồ sơ phiên — chạy profile save <TÊN> <VAI> (câu trả lời ghi theo tên đã xác thực)" >&2; return 1; }
+        by=$me
+      fi
+      exec python3 -I "$lp" ask "$sub" "${pass[@]}" --by "$by" ;;
+    overdue)
+      # Nhắc của watch: chỉ câu owner = mình; manager kênh thêm câu kênh mình mà owner không live.
+      local me_=""; local chan_=""; local -a rest=()
+      while [ $# -gt 0 ]; do case $1 in --me) me_=${2:-}; shift 2 ;; --chan) chan_=${2:-}; shift 2 ;; *) rest+=("$1"); shift ;; esac; done
+      if [ -z "$me_" ]; then exec python3 -I "$lp" ask overdue "${rest[@]}"; fi
+      local live_csv="" o
+      if [ -n "$chan_" ]; then
+        while IFS= read -r o; do [ -n "$o" ] && ask_is_live "$o" && live_csv+="$o,"; done < <(python3 -I "$lp" ask overdue --list-owners --me "$me_" --chan "$chan_" </dev/null)
+        exec python3 -I "$lp" ask overdue --me "$me_" --chan "$chan_" --live "$live_csv"
+      fi
+      exec python3 -I "$lp" ask overdue --me "$me_" ;;
+    *) exec python3 -I "$lp" ask "$sub" "$@" ;;
+  esac
 }
 
 # ───────────── Nhóm B: quản lý task ─────────────
@@ -1238,8 +1326,8 @@ case "${1:-help}" in
   send) shift; cmd_send "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   history) shift; cmd_history "$@" ;;
-  ledger) shift; exec python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py" "$@" ;;
-  ask) shift; exec python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py" ask "$@" ;;
+  ledger) shift; if [ "${1:-}" = ask ]; then shift; cmd_ask "$@"; else exec python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../web/ledger.py" "$@"; fi ;;
+  ask) shift; cmd_ask "$@" ;;
   score) shift; cmd_score "$@" ;;   # alias: 'ask list' = 'ledger ask list'
 
   show) shift; cmd_show "$@" ;;

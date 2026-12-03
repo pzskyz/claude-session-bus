@@ -76,4 +76,67 @@ L set q-keep --json - >/dev/null <<< '{"n":4,"status":"boss","title":"k đã s�
 chk "4a set/import lại giữ answer + answered_at + answer_handled, đổi tiêu đề" $(L get q-keep | python3 -I -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['answer']=='giữ lấy' and d['title'].endswith('tiêu đề') and d['answer_handled'] is False else 1)" && echo 0 || echo 1)
 chk "4b CLI update không truyền answer ⇒ không đụng answer" $(echo '{"suggest":"x"}' | L update q-keep --json - >/dev/null; L get q-keep | grep -q '"answer": "giữ lấy"' && echo 0 || echo 1)
 chk "4c sổ 0600 trong thư mục 0700" $([ "$(stat -c %a $W/led/ledger.sqlite)" = 600 ] && [ "$(stat -c %a $W/led)" = 700 ] && echo 0 || echo 1)
+
+# ---- 5. BUS-ASK-ROUTING-1203: đích bắt buộc, chỉ owner trả lời, migration, nhắc đúng người, kênh
+export CSB_LEDGER_DIR=$W/led5; AO=boss@ch1; AB=other@ch1; AC=mgr@ch2
+chk "5a ask new thiếu đích bị từ chối (không đoán), không tạo dòng" $(! L ask new --q "không đích" >/dev/null 2>&1 && [ -z "$(L ask list)" ] && echo 0 || echo 1)
+chk "5b ask new --owner tên sai (khoảng trắng) bị từ chối" $(! L ask new --owner "a b" --q "x" >/dev/null 2>&1 && echo 0 || echo 1)
+A1=$(L ask new --owner $AO --q "Chốt A?"); A2=$(L ask new --owner $AC --q "Chốt B?" --allow helper@ch2)
+chk "5c ask new có đích ⇒ owner + kênh theo owner (ch1, ch2), allow lưu" $(L ask get $A1 | python3 -I -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['owner']=='$AO' and d['channel']=='ch1' else 1)" && L ask get $A2 | python3 -I -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['channel']=='ch2' and d['allow']==['helper@ch2'] else 1)" && echo 0 || echo 1)
+chk "5d người khác owner trả lời bị từ chối (PermissionError, exit≠0), câu vẫn open" $(! echo "ý kiến" | L ask answer $A1 --by $AB --file - >/dev/null 2>$W/perm.err && grep -q "giao cho $AO" $W/perm.err && L ask get $A1 | grep -q '"status": "open"' && echo 0 || echo 1) "$(cat $W/perm.err)"
+chk "5e thiếu --by ⇒ từ chối (không còn 'team' mặc định)" $(! echo x | L ask answer $A1 --file - >/dev/null 2>&1 && echo 0 || echo 1)
+chk "5f owner trả lời được; answered_by = owner" $(echo "A đây" | L ask answer $A1 --by $AO --file - >/dev/null && L ask get $A1 | python3 -I -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['answered_by']=='$AO' and d['status']=='answered' else 1)" && echo 0 || echo 1)
+chk "5g người trong allow trả lời được" $(echo "B đây" | L ask answer $A2 --by helper@ch2 --file - >/dev/null && L ask get $A2 | grep -q '"answered_by": "helper@ch2"' && echo 0 || echo 1)
+A3=$(L ask new --owner $AO --q "Góp ý thử?")
+chk "5h ask note của người khác: ghi notes {by,text}, KHÔNG đổi status/answer/version-trả-lời" $(echo "mình nghĩ X" | L ask note $A3 --by $AB --file - >/dev/null && L ask get $A3 | python3 -I -c "import json,sys;d=json.load(sys.stdin);n=d['notes'];sys.exit(0 if d['status']=='open' and d['answer'] is None and len(n)==1 and n[0]['by']=='$AB' and n[0]['text']=='mình nghĩ X' else 1)" && echo 0 || echo 1)
+chk "5i ask allow cần CSB_BOSS=1: không có ⇒ từ chối; có ⇒ thêm; thêm rồi người đó trả lời được" $(! L ask allow $A3 --names $AB >/dev/null 2>&1 && CSB_BOSS=1 L ask allow $A3 --names $AB >/dev/null && echo "ok" | L ask answer $A3 --by $AB --file - >/dev/null && echo 0 || echo 1)
+chk "5j trả lời vào câu hỏi tiếp cũng bị chặn nếu không phải owner" $(L ask followup $A1 --q "tiếp?" >/dev/null && ! echo y | L ask answer $A1 --by $AB --file - >/dev/null 2>&1 && echo 0 || echo 1)
+chk "5k ask list --channel lọc đúng kênh; list in cả owner" $([ "$(L ask list --channel ch2 | wc -l)" = 1 ] && L ask list --channel ch2 | grep -q "$AC" && echo 0 || echo 1)
+# nhắc đúng người (ask overdue --me)
+for id in $A1 $A2 $A3; do :; done
+python3 -I - <<'PY'
+import os,sqlite3,time
+c=sqlite3.connect(os.environ['CSB_LEDGER_DIR']+'/ledger.sqlite'); c.execute('UPDATE boss_asks SET asked_ts=?, status=?',(time.time()-3600,'open')); c.commit()
+PY
+chk "5l overdue --me: chỉ câu có owner = mình" $(L ask overdue --me $AO | grep -c NHẮC | grep -qx 2 && [ "$(L ask overdue --me $AC | grep -c NHẮC)" = 1 ] && [ "$(L ask overdue --me nobody@x | grep -c NHẮC)" = 0 ] && echo 0 || echo 1) "$(L ask overdue --me $AO)"
+chk "5m overdue manager kênh (--chan ch1): thêm câu của kênh mà owner KHÔNG live; owner live thì không" $([ "$(L ask overdue --me mgr@ch1 --chan ch1 --live "" | grep -c NHẮC)" = 2 ] && [ "$(L ask overdue --me mgr@ch1 --chan ch1 --live "$AO," | grep -c NHẮC)" = 0 ] && echo 0 || echo 1)
+chk "5n overdue --list-owners: owner khác của câu quá hạn trong kênh" $([ "$(L ask overdue --list-owners --me mgr@ch1 --chan ch1)" = "$AO" ] && echo 0 || echo 1) "$(L ask overdue --list-owners --me mgr@ch1 --chan ch1)"
+# migration: DB schema CŨ (trước BUS-ASK-ROUTING) mở bằng mã mới
+OLDD=$W/led-old; mkdir -p $OLDD; chmod 700 $OLDD
+python3 -I - $OLDD <<'PY'
+import sqlite3,sys,time
+c=sqlite3.connect(sys.argv[1]+'/ledger.sqlite')
+c.execute("CREATE TABLE items(id TEXT PRIMARY KEY, data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)")
+c.execute("CREATE TABLE boss_asks(id TEXT PRIMARY KEY, n INTEGER NOT NULL, question TEXT NOT NULL, asked_at TEXT NOT NULL, asked_ts REAL NOT NULL DEFAULT 0, asked_via TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, answer TEXT, answered_at TEXT, answered_by TEXT, history TEXT NOT NULL DEFAULT '[]', followups TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)")
+c.execute("INSERT INTO boss_asks VALUES('a01',1,'cũ web',?,?,'web','boss-web','open',NULL,NULL,NULL,'[]','[]',1,'t')",('t',time.time()))
+c.execute("INSERT INTO boss_asks VALUES('a02',2,'cũ cli','t',1,'chat','chu-chu@ccam-platform','answered','đã','t','team','[]','[]',2,'t')")
+c.execute("INSERT INTO items VALUES('q1','{\"n\":1,\"status\":\"boss\",\"title\":\"việc cũ\"}',1,'t')")
+c.commit()
+PY
+CSB_LEDGER_DIR=$OLDD python3 -I "$LPY" ask list >/dev/null 2>&1
+BK=$(ls $OLDD/ledger.sqlite.bak-* 2>/dev/null | head -1)
+chk "5o migration: sao lưu có trước khi ALTER (0600), bản sao còn schema cũ + dữ liệu cũ" $([ -n "$BK" ] && [ "$(stat -c %a "$BK")" = 600 ] && python3 -I -c "
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]); cols=[r[1] for r in c.execute('PRAGMA table_info(boss_asks)')]
+sys.exit(0 if 'channel' not in cols and c.execute('SELECT COUNT(*) FROM boss_asks').fetchone()[0]==2 else 1)" "$BK" && echo 0 || echo 1)
+chk "5p migration: có cột channel/allow/notes; owner 'boss-web' → chu-chu@ccam-platform; dòng cũ khác giữ nguyên; kênh mặc định ccam-platform" $(CSB_LEDGER_DIR=$OLDD python3 -I "$LPY" ask get a01 | python3 -I -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d['owner']=='chu-chu@ccam-platform' and d['channel']=='ccam-platform' and d['allow']==[] and d['notes']==[] and d['question']=='cũ web' else 1)" && CSB_LEDGER_DIR=$OLDD python3 -I "$LPY" ask get a02 | grep -q '"answered_by": "team"' && echo 0 || echo 1)
+chk "5q migration idempotent: mở lần hai không sao lưu thêm, không lỗi" $(CSB_LEDGER_DIR=$OLDD python3 -I "$LPY" ask list >/dev/null 2>&1 && [ "$(ls $OLDD/ledger.sqlite.bak-* | wc -l)" = 1 ] && echo 0 || echo 1)
+chk "5r mã CŨ (cột tường minh) vẫn đọc/ghi DB đã nâng: INSERT cũ không lỗi, dòng mới nhận mặc định" $(python3 -I - $OLDD <<'PY' && echo 0 || echo 1
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]+'/ledger.sqlite')
+c.execute("INSERT INTO boss_asks(id,n,question,asked_at,asked_ts,asked_via,owner,status,version,updated_at) VALUES('a03',3,'cũ ghi','t',1,'chat','chu-chu@ccam-platform','open',1,'t')"); c.commit()
+r=c.execute("SELECT id,n,question,asked_at,asked_ts,asked_via,owner,status,answer,answered_at,answered_by,history,followups,version,updated_at FROM boss_asks WHERE id='a03'").fetchone()
+sys.exit(0 if r and c.execute("SELECT channel FROM boss_asks WHERE id='a03'").fetchone()[0]=='ccam-platform' else 1)
+PY
+)
+chk "5s mục sổ việc (items) cũ: đọc ra channel/owner mặc định; list_items lọc theo kênh" $(CSB_LEDGER_DIR=$OLDD python3 -I - "$LPY" <<'PY' && echo 0 || echo 1
+import importlib.util,sys
+spec=importlib.util.spec_from_file_location("ledger",sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+db=m.connect(); x=m.get(db,'q1')
+ok = x['channel']=='ccam-platform' and x['owner']=='chu-chu@ccam-platform' and len(m.list_items(db,channel='ccam-platform'))==1 and m.list_items(db,channel='khac')==[]
+sys.exit(0 if ok else 1)
+PY
+)
+export CSB_LEDGER_DIR=$W/led
+
 echo; echo "== $pass pass, $fail fail =="; [ $fail -eq 0 ]
